@@ -1,0 +1,24 @@
+load("@rules_java//java:java_plugin.bzl", "java_plugin")
+
+# NullAway Error Prone plugin.
+# Loaded via ServiceLoader from the annotation processor path.
+# No processor_class — this is a javac plugin, not a standard annotation processor.
+#
+# Usage: add to a java_library's plugins list along with javacopts:
+#
+#   java_library(
+#       ...
+#       javacopts = [
+#           "-Xep:NullAway:WARN",
+#           "-XepOpt:NullAway:AnnotatedPackages=build.buildfarm",
+#       ],
+#       plugins = ["//tools/nullaway:nullaway_plugin"],
+#   )
+java_plugin(
+    name = "nullaway_plugin",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@buildfarm_maven//:com_google_errorprone_error_prone_core",
+        "@buildfarm_maven//:com_uber_nullaway_nullaway",
+    ],
+)
