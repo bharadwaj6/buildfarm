@@ -44,6 +44,7 @@ import build.buildfarm.common.FailoverInputStreamFactory;
 import build.buildfarm.common.InputStreamFactory;
 import build.buildfarm.common.LoggingMain;
 import build.buildfarm.common.ZstdDecompressingOutputStream.FixedBufferPool;
+import build.buildfarm.common.ZstdDecompressingOutputStream.ZstdFixedBufferPool;
 import build.buildfarm.common.config.BuildfarmConfigs;
 import build.buildfarm.common.config.Cas;
 import build.buildfarm.common.config.GrpcMetrics;
@@ -57,6 +58,7 @@ import build.buildfarm.instance.Instance;
 import build.buildfarm.instance.shard.RedisShardBackplane;
 import build.buildfarm.instance.shard.RemoteInputStreamFactory;
 import build.buildfarm.instance.shard.WorkerStubs;
+import build.buildfarm.instance.shard.codec.ShardCodec;
 import build.buildfarm.instance.stub.StubInstance;
 import build.buildfarm.metrics.prometheus.PrometheusPublisher;
 import build.buildfarm.v1test.Digest;
@@ -79,8 +81,10 @@ import build.buildfarm.worker.cgroup.Group;
 import build.buildfarm.worker.resources.LocalResourceSet;
 import build.buildfarm.worker.resources.LocalResourceSet.PoolResource;
 import build.buildfarm.worker.resources.LocalResourceSetUtils;
+import com.github.luben.zstd.ZstdInputStreamNoFinalizer;
 import com.google.common.base.Strings;
 import com.google.common.cache.LoadingCache;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
@@ -98,10 +102,12 @@ import io.grpc.Status.Code;
 import io.grpc.health.v1.HealthCheckResponse.ServingStatus;
 import io.grpc.protobuf.services.HealthStatusManager;
 import io.grpc.protobuf.services.ProtoReflectionServiceV1;
+import io.grpc.services.ChannelzService;
 import io.prometheus.client.Counter;
 import io.prometheus.client.Gauge;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.InetAddress;
 import java.nio.file.FileSystem;
 import java.nio.file.Files;
@@ -117,10 +123,11 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.logging.Level;
-import javax.annotation.Nullable;
 import javax.naming.ConfigurationException;
 import lombok.extern.java.Log;
+import org.jspecify.annotations.Nullable;
 
 @Log
 public final class Worker extends LoggingMain {
@@ -134,6 +141,8 @@ public final class Worker extends LoggingMain {
           .register();
   private static final Counter workerPausedMetric =
       Counter.build().name("worker_paused").help("Worker paused.").register();
+  private static final Gauge executionSlotUsage = // now Market stock - balance
+      Gauge.build().name("execution_slot_usage").help("Execution slot Usage.").register();
   private static final Gauge executionSlotsTotal =
       Gauge.build()
           .name("execution_slots_total")
@@ -247,6 +256,9 @@ public final class Worker extends LoggingMain {
     serverBuilder.addService(new ByteStreamService(instance));
     serverBuilder.addService(new WorkerControl(this));
     serverBuilder.addService(ProtoReflectionServiceV1.newInstance());
+    if (configs.getWorker().isGrpcChannelz()) {
+      serverBuilder.addService(ChannelzService.newInstance(/* maxPageSize= */ 100));
+    }
     serverBuilder.addService(workerProfileService);
 
     GrpcMetrics.handleGrpcMetricIntercepts(serverBuilder, configs.getWorker().getGrpcMetrics());
@@ -362,7 +374,7 @@ public final class Worker extends LoggingMain {
     }
   }
 
-  private ContentAddressableStorage createStorages(
+  private CASFileCache createStorages(
       InputStreamFactory remoteInputStreamFactory,
       ExecutorService removeDirectoryService,
       Executor accessRecorder,
@@ -385,7 +397,7 @@ public final class Worker extends LoggingMain {
       delegate = storage;
       delegateSkipLoad = cas.isSkipLoad();
     }
-    return storage;
+    return (CASFileCache) storage;
   }
 
   private ContentAddressableStorage createStorage(
@@ -566,7 +578,7 @@ public final class Worker extends LoggingMain {
     throw Status.UNAVAILABLE.withDescription("backplane was stopped").asRuntimeException();
   }
 
-  private void startFailsafeRegistration() {
+  private void startFailsafeRegistration(Supplier<Boolean> isReadOnly) {
     String endpoint = configs.getWorker().getPublicName();
     ShardWorker.Builder worker = ShardWorker.newBuilder().setEndpoint(endpoint);
     worker.setWorkerType(configs.getWorker().getWorkerType());
@@ -578,7 +590,10 @@ public final class Worker extends LoggingMain {
               long workerRegistrationExpiresAt = 0;
 
               ShardWorker nextRegistration(long now) {
-                return worker.setExpireAt(now + registrationOffsetMillis).build();
+                return worker
+                    .setExpireAt(now + registrationOffsetMillis)
+                    .setReadOnly(isReadOnly.get())
+                    .build();
               }
 
               long nextInterval(long now) {
@@ -659,7 +674,8 @@ public final class Worker extends LoggingMain {
               identifier,
               /* subscribeToBackplane= */ true,
               /* runFailsafeOperation= */ false,
-              this::stripOperation);
+              this::stripOperation,
+              ShardCodec.DEFAULT_CODEC);
       backplane.start(configs.getWorker().getPublicName(), workerStubs::invalidate);
     } else {
       throw new IllegalArgumentException("Shard Backplane not set in config");
@@ -701,7 +717,19 @@ public final class Worker extends LoggingMain {
             new Random(),
             workerStubs,
             (worker, t, context) -> {});
-    ContentAddressableStorage storage =
+    if (configs.getWorker().isCompressedBlobTransfer()) {
+      InputStreamFactory base = remoteInputStreamFactory;
+      remoteInputStreamFactory =
+          (compressor, digest, offset) -> {
+            InputStream zstdStream = base.newInput(Compressor.Value.ZSTD, digest, offset);
+            if (compressor == Compressor.Value.IDENTITY) {
+              return new ZstdInputStreamNoFinalizer(
+                  zstdStream, new ZstdFixedBufferPool(zstdBufferPool));
+            }
+            return zstdStream;
+          };
+    }
+    CASFileCache storage =
         createStorages(
             remoteInputStreamFactory,
             removeDirectoryService,
@@ -726,14 +754,20 @@ public final class Worker extends LoggingMain {
     CasWriter writer;
     if (!configs.getWorker().getCapabilities().isCas()) {
       Retrier retrier = new Retrier(Backoff.sequential(5), Retrier.DEFAULT_IS_RETRIABLE);
-      writer = new RemoteCasWriter(backplane, workerStubs, retrier);
+      writer =
+          new RemoteCasWriter(
+              backplane, workerStubs, retrier, configs.getWorker().isCompressedBlobTransfer());
     } else {
       writer = new LocalCasWriter(execFileSystem);
     }
 
+    String endpointName = configs.getWorker().getPublicName();
+    String hostName = InetAddress.getLocalHost().getHostName();
+
     context =
         new ShardWorkerContext(
-            configs.getWorker().getPublicName(),
+            endpointName,
+            ImmutableList.of(endpointName, hostName, identifier),
             Duration.newBuilder().setSeconds(configs.getWorker().getOperationPollPeriod()).build(),
             backplane::pollExecution,
             inputFetchStageWidth,
@@ -755,12 +789,18 @@ public final class Worker extends LoggingMain {
             configs.getWorker().isAllowBringYourOwnContainer(),
             configs.getWorker().isErrorOperationRemainingResources(),
             configs.getWorker().isErrorOperationOutputSizeExceeded(),
+            configs.getWorker().isExecutionMarket(),
+            configs.getWorker().getIgnoreMarketExecutionMnemonics(),
             resourceSet,
             writer);
 
+    // initial balance for market is available slots
+    final int marketStock = context.market().balance();
+    context.market().onChangeBalance(balance -> executionSlotUsage.set(marketStock - balance));
+
     pipeline = new Pipeline();
     SuperscalarPipelineStage inputFetchStage = null;
-    SuperscalarPipelineStage executeActionStage = null;
+    ExecuteActionStage executeActionStage = null;
     SuperscalarPipelineStage reportResultStage = null;
     PutOperationStage completeStage = null;
     if (configs.getWorker().getCapabilities().isExecution()) {
@@ -783,13 +823,11 @@ public final class Worker extends LoggingMain {
       pipeline.add(reportResultStage, 1);
     }
 
-    String workerName = InetAddress.getLocalHost().getHostName();
-
     WorkerProfileService workerProfileService =
         new WorkerProfileService(
-            workerName,
+            endpointName,
             configs.getWorker().getPublicName(),
-            (CASFileCache) storage,
+            storage,
             matchStage,
             inputFetchStage,
             executeActionStage,
@@ -812,6 +850,7 @@ public final class Worker extends LoggingMain {
         new FutureCallback<>() {
           @Override
           public void onSuccess(Void result) {
+            log.log(INFO, String.format("%s initialized", identifier));
             healthStatusManager.setStatus(
                 HealthStatusManager.SERVICE_NAME_ALL_SERVICES, ServingStatus.SERVING);
             PrometheusPublisher.startHttpServer(configs.getPrometheusPort());
@@ -823,15 +862,13 @@ public final class Worker extends LoggingMain {
           }
         },
         directExecutor());
-    startFailsafeRegistration();
+    startFailsafeRegistration(storage::isReadOnly);
 
     pipeline.start();
     healthCheckMetric.labels("start").inc();
     inputFetchSlotsTotal.set(inputFetchStageWidth);
-    executionSlotsTotal.set(executeStageWidth);
+    executionSlotsTotal.set(marketStock);
     reportResultSlotsTotal.set(reportResultStageWidth);
-
-    log.log(INFO, String.format("%s initialized", identifier));
   }
 
   @Override
@@ -842,6 +879,10 @@ public final class Worker extends LoggingMain {
 
   private void awaitTermination() throws InterruptedException {
     pipeline.join();
+    pipeline = null;
+    if (configs.getWorker().getCapabilities().isExecution()) {
+      initiateShutdown();
+    }
     if (server != null && !server.isTerminated()) {
       int retries = 5;
       while (retries > 0) {

@@ -15,11 +15,21 @@
 package build.buildfarm.worker.cgroup;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static java.util.logging.Level.SEVERE;
 
+import com.google.common.collect.ImmutableMap;
 import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.Reader;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Map;
+import java.util.StringTokenizer;
+import lombok.extern.java.Log;
 
+@Log
 public class Cpu extends Controller {
-  private static final int CPU_GRANULARITY = 100_000; // microseconds (μS)
+  private static final int CPU_GRANULARITY = 100_000; // 100 milliseconds (mS)
 
   Cpu(Group group) {
     super(group);
@@ -30,10 +40,81 @@ public class Cpu extends Controller {
     return "cpu";
   }
 
-  @Deprecated(forRemoval = true)
-  public int getShares() throws IOException {
-    open();
-    return readLong("cpu.shares");
+  @Override
+  public Map<String, Long> sample() {
+    ImmutableMap.Builder<String, Long> sample = ImmutableMap.builder();
+    Path statPath = getPath().resolve("cpu.stat");
+    Path pressurePath = getPath().resolve("cpu.pressure");
+
+    char[] data = new char[1024];
+    int len;
+    try (Reader in = new InputStreamReader(Files.newInputStream(statPath))) {
+      len = in.read(data);
+      if (len == data.length) {
+        throw new RuntimeException("cpu.stat data too long");
+      }
+      // codepoint?
+      String name = null;
+      for (StringTokenizer st = new StringTokenizer(new String(data)); st.hasMoreTokens(); ) {
+        String token = st.nextToken();
+        if (name == null) {
+          name = token;
+        } else {
+          sample.put(getControllerName() + "." + name, Long.parseLong(token));
+          name = null;
+        }
+      }
+    } catch (IOException e) {
+      log.log(SEVERE, "error reading " + statPath, e);
+    }
+
+    try (Reader in = new InputStreamReader(Files.newInputStream(pressurePath))) {
+      len = in.read(data);
+      if (len == data.length) {
+        throw new RuntimeException("cpu.pressure data too long");
+      }
+      // codepoint?
+      String name = null;
+      // some avg10=0.00 avg60=0.00 avg300=0.00 total=0
+      boolean hundredths = false;
+      long value_hths = 0;
+      boolean first = true;
+      for (StringTokenizer st =
+              new StringTokenizer(new String(data), " \t\n\r\f=.", /* returnDelims= */ true);
+          st.hasMoreTokens(); ) {
+        String token = st.nextToken();
+        if (first) {
+          first = false;
+        } else if (token.equals("\n") || token.equals(" ")) {
+          if (name != null) {
+            sample.put(getControllerName() + ".pressure." + name, value_hths);
+            name = null;
+          }
+          // only concern ourselves with some
+          if (token.equals("\n")) {
+            break;
+          }
+        } else if (!token.equals("=") && !token.equals("some")) {
+          if (name == null) {
+            name = token;
+          } else if (token.equals(".")) {
+            hundredths = true;
+          } else {
+            long value = Long.parseLong(token);
+            if (hundredths) {
+              value_hths += value;
+              hundredths = false;
+            } else {
+              value_hths = value * 100;
+            }
+          }
+        }
+      }
+    } catch (IOException e) {
+      log.log(SEVERE, "error reading " + pressurePath, e);
+    }
+
+    return sample.build();
   }
 
   /**
@@ -49,16 +130,10 @@ public class Cpu extends Controller {
     if (shares > 0) {
       open();
       // If you really have a 1000-core machine, please patch this =)
-      checkArgument(
-          shares < 1000,
-          "for cgroups v1 and v2 compatibility, the argument is now the cpu cores to allocate.");
-      if (Group.VERSION == CGroupVersion.CGROUPS_V2) {
-        // cpu.weight in the range [1,10_000]
-        // the default is 100, so we want to set something every time.
-        writeInt("cpu.weight", shares);
-      } else if (Group.VERSION == CGroupVersion.CGROUPS_V1) {
-        writeInt("cpu.shares", shares * 1024);
-      }
+      checkArgument(shares < 1000, "shares must be less than 1000");
+      // cpu.weight in the range [1,10_000]
+      // the default is 100, so we want to set something every time.
+      writeInt("cpu.weight", shares);
     }
   }
 
@@ -68,19 +143,12 @@ public class Cpu extends Controller {
    * @param cpuCores whole cores. 1 == 1 CPU core.
    */
   public void setMaxCpu(int cpuCores) throws IOException {
-    open();
-    if (Group.VERSION == CGroupVersion.CGROUPS_V2) {
-      writeIntPair("cpu.max", cpuCores * CPU_GRANULARITY, CPU_GRANULARITY);
-    } else if (Group.VERSION == CGroupVersion.CGROUPS_V1) {
-      setCFSPeriodAndQuota(CPU_GRANULARITY, cpuCores * CPU_GRANULARITY);
-    }
+    setCpu(cpuCores * CPU_GRANULARITY);
   }
 
-  // CGroups v1
-  @Deprecated(forRemoval = true)
-  private void setCFSPeriodAndQuota(int periodMicroseconds, int quotaMicroseconds)
-      throws IOException {
-    writeInt("cpu.cfs_period_us", periodMicroseconds);
-    writeInt("cpu.cfs_quota_us", quotaMicroseconds);
+  @Override
+  public void setCpu(int cpu_us) throws IOException {
+    open();
+    writeIntPair("cpu.max", cpu_us, CPU_GRANULARITY);
   }
 }

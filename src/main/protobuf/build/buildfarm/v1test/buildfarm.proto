@@ -276,6 +276,8 @@ message ShardWorker {
   int32 worker_type = 3;
 
   int64 first_registered_at = 4;
+
+  bool read_only = 5;
 }
 
 message WorkerChange {
@@ -455,6 +457,8 @@ message BackplaneStatus {
 
   repeated string active_storage_workers = 12;
 
+  repeated ShardWorker workers = 14;
+
   repeated string active_execute_workers = 13;
 
   int64 cas_lookup_size = 5;
@@ -591,6 +595,22 @@ message StageInformation {
   int32 slots_used = 3;
 
   repeated string operation_names = 4;
+
+  repeated WorkerExecution executions = 5;
+}
+
+message WorkerExecution {
+  // longrunning operation name
+  string name = 1;
+
+  repeated Resource resources = 2;
+}
+
+message Resource {
+  // retained resource name for execution
+  string name = 1;
+
+  int32 amount = 2;
 }
 
 message BatchWorkerProfilesResponse {
@@ -635,6 +655,9 @@ message WorkerProfileMessage {
 
   // the total size of evicted Entries since last profile request
   int64 cas_evicted_entry_size = 6;
+
+  // If the CAS is in read-only mode
+  bool cas_read_only = 17;
 
   // used for removed fields representing composed used/configured slots
   reserved 7 to 8;
@@ -728,4 +751,9 @@ message WorkerExecutedMetadata {
   int64 fetched_bytes = 1;
 
   repeated string linked_input_directories = 2;
+
+  // variable resource-defined usage keys mapped to quantified usage consumed
+  // by an execution during worker processing. May include cpu, io, ram with
+  // descriptive prefixes.
+  map<string, int64> usage = 3;
 }

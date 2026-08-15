@@ -22,8 +22,8 @@ import com.google.common.base.Suppliers;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.UncheckedExecutionException;
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.lang.reflect.Field;
 import java.nio.file.DirectoryStream;
 import java.nio.file.FileStore;
@@ -42,7 +42,6 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
 import java.util.logging.Level;
-import javax.annotation.Nullable;
 import jnr.constants.platform.OpenFlags;
 import jnr.ffi.LibraryLoader;
 import jnr.ffi.Pointer;
@@ -52,6 +51,7 @@ import lombok.extern.java.Log;
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
 import org.apache.commons.io.IOUtils;
+import org.jspecify.annotations.Nullable;
 
 @Log
 public final class Utils {
@@ -498,17 +498,17 @@ public final class Utils {
    *     execution is performed in the docker container, it will return ta stream object so that
    *     files can be extracted.
    */
-  public static void unTar(TarArchiveInputStream tis, File destinationPath) throws IOException {
+  public static void unTar(TarArchiveInputStream tis, Path destinationPath) throws IOException {
     TarArchiveEntry tarEntry;
     while ((tarEntry = tis.getNextTarEntry()) != null) {
       // Directories don't need copied over. We ensure the destination path exists.
       if (tarEntry.isDirectory()) {
-        destinationPath.mkdirs();
+        Files.createDirectories(destinationPath);
       }
 
       // Copy tar files to the destination path
       else {
-        try (FileOutputStream fos = new FileOutputStream(destinationPath)) {
+        try (OutputStream fos = Files.newOutputStream(destinationPath)) {
           IOUtils.copy(tis, fos);
         }
       }

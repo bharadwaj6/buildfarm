@@ -9,6 +9,7 @@ server:
   name: shard
   actionCacheReadOnly: false
   port: 8980
+  grpcChannelz: false
   bindAddress: ''
   grpcMetrics:
     enabled: true
@@ -41,11 +42,11 @@ server:
     commandCacheMaxEntries: 10000
     digestToActionCacheMaxEntries: 10000
     recentServedExecutionsCacheMaxEntries: 10000
+    actionCacheMaxEntries: 10000
   admin:
     deploymentEnvironment: AWS
     clusterEndpoint: grpc://localhost
   metrics:
-    publisher: LOG
     logLevel: FINEST
     topic: test
     topicMaxConnections: 1000
@@ -68,9 +69,9 @@ backplane:
   workerChannel: WorkerChannel
   actionCachePrefix: ActionCache
   actionCacheExpire: 2419200 # 4 weeks
-  actionBlacklistPrefix: ActionBlacklist
-  actionBlacklistExpire: 3600 # 1 hour
-  invocationBlacklistPrefix: InvocationBlacklist
+  actionBlocklistPrefix: ActionBlocklist
+  actionBlocklistExpire: 3600 # 1 hour
+  invocationBlocklistPrefix: InvocationBlocklist
   operationPrefix: Operation
   operationExpire: 604800 # 1 week
   preQueuedOperationsListName: '{Arrival}:PreQueuedOperations'
@@ -105,6 +106,7 @@ backplane:
       value: '*'
 worker:
   port: 8981
+  grpcChannelz: false
   publicName: localhost:8981
   grpcMetrics:
     enabled: false
@@ -155,6 +157,7 @@ worker:
     selectForTmpFs: false
   createSymlinkOutputs: false
   zstdBufferPoolSize: 2048
+  compressedBlobTransfer: false
   executionPolicies:
   - name: test
     prioritized: false
@@ -170,12 +173,8 @@ worker:
   persistentWorkerActionMnemonicAllowlist:
   - '*'
 executionWrappers:
-  cgroups1: /usr/bin/cgexec
   cgroups2: /app/build_buildfarm/cgexec-wrapper
   unshare: /usr/bin/unshare
   linuxSandbox: /app/build_buildfarm/linux-sandbox
   asNobody: /app/build_buildfarm/as-nobody
   processWrapper: /app/build_buildfarm/process-wrapper
-  skipSleep: /app/build_buildfarm/skip_sleep
-  skipSleepPreload: /app/build_buildfarm/skip_sleep_preload.so
-  delay: /app/build_buildfarm/delay.sh

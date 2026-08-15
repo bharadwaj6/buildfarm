@@ -48,6 +48,7 @@ import build.buildfarm.worker.WorkerContext;
 import build.buildfarm.worker.resources.LocalResourceSet;
 import build.buildfarm.worker.resources.LocalResourceSet.PoolResource;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.jimfs.Jimfs;
 import com.google.protobuf.Duration;
@@ -102,10 +103,10 @@ public class ShardWorkerContextTest {
   WorkerContext createTestContext(
       Iterable<ExecutionPolicy> policies, LocalResourceSet resourceSet) {
     return new ShardWorkerContext(
-        "test",
+        "testWorker",
+        ImmutableList.of("test"),
         /* operationPollPeriod= */ Duration.getDefaultInstance(),
         /* operationPoller= */ (queueEntry, stage, requeueAt) -> false,
-        /* inlineContentLimit= */
         /* inputFetchStageWidth= */ 0,
         /* executeStageWidth= */ 0,
         /* reportResultStageWidth= */ 1,
@@ -115,8 +116,6 @@ public class ShardWorkerContextTest {
         inputStreamFactory,
         policies,
         instance,
-        /* deadlineAfter= */
-        /* deadlineAfterUnits= */
         /* defaultActionTimeout= */ Duration.getDefaultInstance(),
         /* maximumActionTimeout= */ Duration.getDefaultInstance(),
         /* defaultMaxCores= */ 0,
@@ -125,6 +124,8 @@ public class ShardWorkerContextTest {
         /* allowBringYourOwnContainer= */ false,
         /* errorOperationRemainingResources= */ false,
         /* errorOperationOutputSizeExceeded= */ false,
+        /* marketExecution= */ false,
+        /* ignoreMarketExecutionMnemonics= */ ImmutableSet.of(),
         resourceSet,
         writer);
   }
@@ -158,7 +159,6 @@ public class ShardWorkerContextTest {
 
   @Test
   public void dequeueMatchSettingsPlatformRejectsInvalidQueueEntry() throws Exception {
-    configs.getWorker().getDequeueMatchSettings().setAcceptEverything(false);
     configs.getWorker().getDequeueMatchSettings().setAllowUnmatched(false);
     WorkerContext context = createTestContext();
     Platform matchPlatform =
@@ -185,7 +185,6 @@ public class ShardWorkerContextTest {
 
   @Test
   public void dequeueMatchSettingsPlatformAcceptsValidQueueEntry() throws Exception {
-    configs.getWorker().getDequeueMatchSettings().setAcceptEverything(false);
     configs.getWorker().getDequeueMatchSettings().setAllowUnmatched(false);
     Platform testOSPlatform =
         Platform.newBuilder()

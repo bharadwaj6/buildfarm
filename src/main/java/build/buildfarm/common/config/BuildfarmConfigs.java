@@ -7,13 +7,11 @@ import build.buildfarm.common.SystemProcessors;
 import com.google.common.base.Strings;
 import com.google.devtools.common.options.OptionsParser;
 import com.google.devtools.common.options.OptionsParsingException;
-import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetAddress;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -50,12 +48,13 @@ public final class BuildfarmConfigs {
     public Object construct(Node node) {
       final ScalarNode scalarNode = (ScalarNode) node;
       final String value = scalarNode.getValue();
-      try {
-        final InputStream input = new FileInputStream(new File(configsBasePath + "/" + value));
+      try (InputStream input = Files.newInputStream(Path.of(configsBasePath + "/" + value))) {
         final Yaml yaml = new Yaml(constructor);
         return yaml.load(input);
-      } catch (FileNotFoundException ex) {
+      } catch (NoSuchFileException ex) {
         throw new RuntimeException("Could not find config file: " + value);
+      } catch (IOException ex) {
+        throw new RuntimeException("Could not read config file: " + value, ex);
       }
     }
   }
@@ -214,6 +213,7 @@ public final class BuildfarmConfigs {
         .setPublicName(
             adjustPublicName(configs.getWorker().getPublicName(), configs.getWorker().getPort()));
     adjustRedisUri(configs);
+    adjustCompressedBlobTransfer(configs);
 
     // Automatically set disk space to 90% of available space on the worker volume.
     // User configured value in .yaml will always take presedence.
@@ -239,11 +239,9 @@ public final class BuildfarmConfigs {
     }
 
     if (configs.getWorker().getExecuteStageWidth() == 0) {
-      configs
-          .getWorker()
-          .setExecuteStageWidth(
-              Math.max(
-                  1, SystemProcessors.get() - configs.getWorker().getExecuteStageWidthOffset()));
+      int processorCount = SystemProcessors.get();
+      int widthOffset = configs.getWorker().getExecuteStageWidthOffset();
+      configs.getWorker().setExecuteStageWidth(Math.max(1, processorCount - widthOffset));
       log.info(
           String.format(
               "executeStageWidth modified to %d", configs.getWorker().getExecuteStageWidth()));
@@ -289,6 +287,20 @@ public final class BuildfarmConfigs {
     return publicName;
   }
 
+  private static void adjustCompressedBlobTransfer(BuildfarmConfigs configs) {
+    // use environment override (useful for containerized deployment)
+    if (!Strings.isNullOrEmpty(System.getenv("COMPRESSED_BLOB_TRANSFER"))) {
+      configs
+          .getWorker()
+          .setCompressedBlobTransfer(
+              Boolean.parseBoolean(System.getenv("COMPRESSED_BLOB_TRANSFER")));
+      log.info(
+          String.format(
+              "compressedBlobTransfer modified to %b",
+              configs.getWorker().isCompressedBlobTransfer()));
+    }
+  }
+
   private static void adjustRedisUri(BuildfarmConfigs configs) {
     // use environment override (useful for containerized deployment)
     if (!Strings.isNullOrEmpty(System.getenv("REDIS_URI"))) {
@@ -318,16 +330,6 @@ public final class BuildfarmConfigs {
     // Create a mapping from the execution wrappers to the features they enable.
     ExecutionWrapperProperties wrapperProperties = new ExecutionWrapperProperties();
     wrapperProperties.mapping.put(
-        new ArrayList<String>(Arrays.asList(configs.getExecutionWrappers().getCgroups1())),
-        new ArrayList<String>(
-            Arrays.asList(
-                "limit_execution",
-                ExecutionProperties.CORES,
-                ExecutionProperties.MIN_CORES,
-                ExecutionProperties.MAX_CORES,
-                ExecutionProperties.MIN_MEM,
-                ExecutionProperties.MAX_MEM)));
-    wrapperProperties.mapping.put(
         new ArrayList<String>(Arrays.asList(configs.getExecutionWrappers().getCgroups2())),
         new ArrayList<String>(
             Arrays.asList(
@@ -353,15 +355,6 @@ public final class BuildfarmConfigs {
     wrapperProperties.mapping.put(
         new ArrayList<String>(Arrays.asList(configs.getExecutionWrappers().getProcessWrapper())),
         new ArrayList<String>(Arrays.asList(ExecutionProperties.PROCESS_WRAPPER)));
-
-    wrapperProperties.mapping.put(
-        new ArrayList<String>(
-            Arrays.asList(
-                configs.getExecutionWrappers().getSkipSleep(),
-                configs.getExecutionWrappers().getSkipSleepPreload(),
-                configs.getExecutionWrappers().getDelay())),
-        new ArrayList<String>(
-            Arrays.asList(ExecutionProperties.SKIP_SLEEP, ExecutionProperties.TIME_SHIFT)));
 
     return wrapperProperties;
   }

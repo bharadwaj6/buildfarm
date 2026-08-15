@@ -14,9 +14,7 @@
 
 package build.buildfarm.worker;
 
-import build.bazel.remote.execution.v2.Action;
 import build.bazel.remote.execution.v2.Command;
-import build.bazel.remote.execution.v2.DigestFunction;
 import build.bazel.remote.execution.v2.Directory;
 import build.buildfarm.cas.ContentAddressableStorage;
 import build.buildfarm.common.InputStreamFactory;
@@ -32,7 +30,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
-import javax.annotation.Nullable;
+import org.jspecify.annotations.Nullable;
 
 public interface ExecFileSystem extends InputStreamFactory {
   ListenableFuture<Void> start(Consumer<List<Digest>> onDigests, boolean skipLoad, boolean writable)
@@ -49,8 +47,7 @@ public interface ExecFileSystem extends InputStreamFactory {
   Path createExecDir(
       String operationName,
       Map<build.bazel.remote.execution.v2.Digest, Directory> directoriesIndex,
-      DigestFunction.Value digestFunction,
-      Action action,
+      Digest inputRootDigest,
       Command command,
       @Nullable UserPrincipal owner,
       WorkerExecutedMetadata.Builder workerExecutedMetadata)
@@ -110,9 +107,9 @@ public interface ExecFileSystem extends InputStreamFactory {
   }
 
   class ExecDigestAttributes extends ExecBaseAttributes {
-    private final build.bazel.remote.execution.v2.Digest digest;
+    private final Digest digest;
 
-    ExecDigestAttributes(build.bazel.remote.execution.v2.Digest digest, ExecFileType type) {
+    ExecDigestAttributes(Digest digest, ExecFileType type) {
       super(type);
       this.digest = digest;
     }
@@ -124,14 +121,14 @@ public interface ExecFileSystem extends InputStreamFactory {
 
     @Override
     public long size() {
-      return digest.getSizeBytes();
+      return digest.getSize();
     }
   }
 
   class ExecFileAttributes extends ExecDigestAttributes {
     private final boolean isExecutable;
 
-    ExecFileAttributes(build.bazel.remote.execution.v2.Digest digest, boolean isExecutable) {
+    ExecFileAttributes(Digest digest, boolean isExecutable) {
       super(digest, ExecFileType.FILE);
       this.isExecutable = isExecutable;
     }
@@ -165,7 +162,7 @@ public interface ExecFileSystem extends InputStreamFactory {
   }
 
   class ExecDirectoryAttributes extends ExecDigestAttributes {
-    ExecDirectoryAttributes(build.bazel.remote.execution.v2.Digest digest) {
+    ExecDirectoryAttributes(Digest digest) {
       super(digest, ExecFileType.DIRECTORY);
     }
   }

@@ -48,6 +48,7 @@ import static net.javacrumbs.futureconverter.java8guava.FutureConverter.toComple
 import static net.javacrumbs.futureconverter.java8guava.FutureConverter.toListenableFuture;
 
 import build.bazel.remote.execution.v2.Action;
+import build.bazel.remote.execution.v2.ActionCacheUpdateCapabilities;
 import build.bazel.remote.execution.v2.ActionResult;
 import build.bazel.remote.execution.v2.BatchReadBlobsResponse.Response;
 import build.bazel.remote.execution.v2.CacheCapabilities;
@@ -92,6 +93,7 @@ import build.buildfarm.common.redis.RedisHashtags;
 import build.buildfarm.instance.Instance;
 import build.buildfarm.instance.server.Filter;
 import build.buildfarm.instance.server.NodeInstance;
+import build.buildfarm.instance.shard.codec.ShardCodec;
 import build.buildfarm.instance.stub.StubInstance;
 import build.buildfarm.v1test.BackplaneStatus;
 import build.buildfarm.v1test.BatchWorkerProfilesResponse;
@@ -178,9 +180,9 @@ import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.stream.Collectors;
-import javax.annotation.Nullable;
 import javax.naming.ConfigurationException;
 import lombok.extern.java.Log;
+import org.jspecify.annotations.Nullable;
 
 @Log
 public class ServerInstance extends NodeInstance {
@@ -188,8 +190,6 @@ public class ServerInstance extends NodeInstance {
 
   private static final String TIMEOUT_OUT_OF_BOUNDS =
       "A timeout specified is out of bounds with a configured range";
-
-  private static final int DEFAULT_MAX_LOCAL_ACTION_CACHE_SIZE = 1000000;
 
   private static final int TRANSFORM_TOKENS = 256;
 
@@ -295,16 +295,14 @@ public class ServerInstance extends NodeInstance {
 
   private static BuildfarmConfigs configs = BuildfarmConfigs.getInstance();
 
-  // TODO: move to config
-  private static final Duration queueTimeout = Durations.fromSeconds(60);
-
   private static Backplane createBackplane(String identifier) throws ConfigurationException {
     if (configs.getBackplane().getType().equals(SHARD)) {
       return new RedisShardBackplane(
           identifier,
           /* subscribeToBackplane= */ true,
           configs.getServer().isRunFailsafeOperation(),
-          ServerInstance::stripExecution);
+          ServerInstance::stripExecution,
+          ShardCodec.DEFAULT_CODEC);
     } else {
       throw new IllegalArgumentException("Shard Backplane not set in config");
     }
@@ -329,7 +327,9 @@ public class ServerInstance extends NodeInstance {
         name,
         backplane,
         new ShardActionCache(
-            DEFAULT_MAX_LOCAL_ACTION_CACHE_SIZE, backplane, actionCacheFetchService),
+            configs.getServer().getCaches().getActionCacheMaxEntries(),
+            backplane,
+            actionCacheFetchService),
         configs.getServer().isRunDispatchedMonitor(),
         configs.getServer().getDispatchedMonitorIntervalSeconds(),
         configs.getServer().isRunOperationQueuer(),
@@ -531,7 +531,8 @@ public class ServerInstance extends NodeInstance {
                   backplane::isStopped,
                   dispatchedOperations,
                   this::requeueOperation,
-                  dispatchedMonitorIntervalSeconds));
+                  dispatchedMonitorIntervalSeconds,
+                  Durations.fromSeconds(configs.getServer().getRequeueTimeout())));
     } else {
       dispatchedMonitor = null;
     }
@@ -600,7 +601,11 @@ public class ServerInstance extends NodeInstance {
                       transformPollerExecutor);
                   try {
                     log.log(Level.FINER, "queueing " + operationName);
-                    ListenableFuture<Void> queueFuture = queue(executeEntry, poller, queueTimeout);
+                    ListenableFuture<Void> queueFuture =
+                        queue(
+                            executeEntry,
+                            poller,
+                            Durations.fromSeconds(configs.getServer().getQueueTimeout()));
                     addCallback(
                         queueFuture,
                         new FutureCallback<>() {
@@ -889,7 +894,10 @@ public class ServerInstance extends NodeInstance {
       RequestMetadata requestMetadata) {
     Deque<String> workers;
     try {
-      List<String> workersList = new ArrayList<>(backplane.getStorageWorkers());
+      List<String> workersList =
+          backplane.getStorageWorkers().stream()
+              .map(w -> w.getEndpoint())
+              .collect(Collectors.toList());
       Collections.shuffle(workersList, rand);
       workers = new ArrayDeque<>(workersList);
     } catch (IOException e) {
@@ -938,7 +946,10 @@ public class ServerInstance extends NodeInstance {
       Map<build.buildfarm.v1test.Digest, Set<String>> foundBlobs =
           backplane.getBlobDigestsWorkers(
               Iterables.transform(uniqueDigests, d -> DigestUtil.fromDigest(d, digestFunction)));
-      Set<String> workerSet = backplane.getStorageWorkers();
+      Set<String> workerSet =
+          backplane.getStorageWorkers().stream()
+              .map(w -> w.getEndpoint())
+              .collect(Collectors.toSet());
       Map<String, Long> workersStartTime = backplane.getWorkersStartTimeInEpochSecs(workerSet);
       Map<Digest, Set<String>> digestAndWorkersMap =
           uniqueDigests.stream()
@@ -1281,7 +1292,10 @@ public class ServerInstance extends NodeInstance {
     Set<String> workerSet;
     Set<String> locationSet;
     try {
-      workerSet = backplane.getStorageWorkers();
+      workerSet =
+          backplane.getStorageWorkers().stream()
+              .map(w -> w.getEndpoint())
+              .collect(Collectors.toSet());
       locationSet = backplane.getBlobLocationSet(blobDigest);
       workersList = new ArrayList<>(Sets.intersection(locationSet, workerSet));
     } catch (IOException e) {
@@ -1452,28 +1466,18 @@ public class ServerInstance extends NodeInstance {
   }
 
   private Instance writeInstanceSupplier() {
-    String worker = getRandomWorker();
+    String worker = getRandomWritingWorker();
     return workerStub(worker);
   }
 
-  String getRandomWorker() {
-    Set<String> workerSet;
+  String getRandomWritingWorker() {
     try {
-      workerSet = backplane.getStorageWorkers();
+      return Shard.getRandomWritingWorker(backplane, rand);
+    } catch (NoAvailableWorkersException e) {
+      throw Status.UNAVAILABLE.withDescription(e.getMessage()).withCause(e).asRuntimeException();
     } catch (IOException e) {
       throw Status.fromThrowable(e).asRuntimeException();
     }
-    if (workerSet.isEmpty()) {
-      throw Status.UNAVAILABLE.withDescription("no available workers").asRuntimeException();
-    }
-    int index = rand.nextInt(workerSet.size());
-    // best case no allocation average n / 2 selection
-    Iterator<String> iter = workerSet.iterator();
-    String worker = null;
-    while (iter.hasNext() && index-- >= 0) {
-      worker = iter.next();
-    }
-    return worker;
   }
 
   private Instance workerStub(String worker) {
@@ -1691,7 +1695,9 @@ public class ServerInstance extends NodeInstance {
       Executor executor,
       RequestMetadata requestMetadata) {
     Context.CancellableContext withDeadline =
-        Context.current().withDeadlineAfter(60, SECONDS, contextDeadlineScheduler);
+        Context.current()
+            .withDeadlineAfter(
+                configs.getServer().getExpectTimeout(), SECONDS, contextDeadlineScheduler);
     Context previousContext = withDeadline.attach();
     try {
       ListenableFuture<T> future = super.expect(digest, parser, executor, requestMetadata);
@@ -1841,6 +1847,15 @@ public class ServerInstance extends NodeInstance {
         .build();
   }
 
+  // version specification: low 2.0, high >= 2.2
+  // Servers SHOULD prefer those set [in Action]
+  private Platform queuedOperationPlatform(QueuedOperation queuedOperation) {
+    if (queuedOperation.getAction().hasPlatform()) {
+      return queuedOperation.getAction().getPlatform();
+    }
+    return queuedOperation.getCommand().getPlatform();
+  }
+
   private ListenableFuture<QueuedOperationResult> uploadQueuedOperation(
       DigestUtil digestUtil,
       QueuedOperation queuedOperation,
@@ -1860,7 +1875,7 @@ public class ServerInstance extends NodeInstance {
         QueueEntry.newBuilder()
             .setExecuteEntry(executeEntry)
             .setQueuedOperationDigest(queuedOperationDigest)
-            .setPlatform(queuedOperation.getCommand().getPlatform())
+            .setPlatform(queuedOperationPlatform(queuedOperation))
             .build();
     return transform(
         retryWriteBlobFuture(
@@ -2412,7 +2427,7 @@ public class ServerInstance extends NodeInstance {
           return immediateFailedFuture(
               Status.RESOURCE_EXHAUSTED.withDescription("Too many jobs pending").asException());
         }
-        ignoreMerge = ignoreMerge || lookupAttempts != 0;
+        ignoreMerge = ignoreMerge || lookupAttempts == 0;
         execution =
             schedule(
                 actionDigest,
@@ -2610,7 +2625,9 @@ public class ServerInstance extends NodeInstance {
     }
 
     Context.CancellableContext withDeadline =
-        Context.current().withDeadlineAfter(60, SECONDS, contextDeadlineScheduler);
+        Context.current()
+            .withDeadlineAfter(
+                configs.getServer().getCacheCheckTimeout(), SECONDS, contextDeadlineScheduler);
     try {
       return checkCacheFutureCancellable(actionKey, operation, requestMetadata, withDeadline);
     } catch (RuntimeException e) {
@@ -2863,7 +2880,7 @@ public class ServerInstance extends NodeInstance {
                     .setExecuteEntry(executeEntry)
                     .setQueuedOperationDigest(queuedOperationMetadata.getQueuedOperationDigest())
                     .setPlatform(
-                        profiledQueuedMetadata.getQueuedOperation().getCommand().getPlatform())
+                        queuedOperationPlatform(profiledQueuedMetadata.getQueuedOperation()))
                     .build();
             try {
               ensureCanQueue(stopwatch);
@@ -3364,7 +3381,7 @@ public class ServerInstance extends NodeInstance {
     if (!useDenyList) {
       return false;
     }
-    return backplane.isBlacklisted(requestMetadata);
+    return backplane.isBlocklisted(requestMetadata);
   }
 
   @Override
@@ -3374,6 +3391,9 @@ public class ServerInstance extends NodeInstance {
             ? SymlinkAbsolutePathStrategy.Value.ALLOWED
             : SymlinkAbsolutePathStrategy.Value.DISALLOWED;
     return super.getCacheCapabilities().toBuilder()
+        .setActionCacheUpdateCapabilities(
+            ActionCacheUpdateCapabilities.newBuilder()
+                .setUpdateEnabled(!configs.getServer().isActionCacheReadOnly()))
         .setSymlinkAbsolutePathStrategy(symlinkAbsolutePathStrategy)
         .build();
   }

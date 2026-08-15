@@ -19,18 +19,19 @@ import static build.buildfarm.common.base.System.isWindows;
 import static com.google.common.base.Preconditions.checkArgument;
 
 import com.google.common.io.ByteStreams;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.logging.Level;
-import javax.annotation.Nullable;
 import lombok.extern.java.Log;
+import org.jspecify.annotations.NullMarked;
+import org.jspecify.annotations.Nullable;
 
 /** Generic code to interact with the platform-specific JNI code bundle. */
 @Log
+@NullMarked
 public final class JniLoader {
   @Nullable private static final Throwable JNI_LOAD_ERROR;
 
@@ -75,7 +76,7 @@ public final class JniLoader {
         if (resource == null) {
           throw new UnsatisfiedLinkError("Resource " + resourceName + " not in JAR");
         }
-        try (OutputStream diskFile = new FileOutputStream(tempFile.toString())) {
+        try (OutputStream diskFile = Files.newOutputStream(tempFile)) {
           ByteStreams.copy(resource, diskFile);
         }
       }

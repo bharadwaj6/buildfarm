@@ -25,7 +25,6 @@ import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
 import build.bazel.remote.execution.v2.Action;
 import build.bazel.remote.execution.v2.ActionResult;
 import build.bazel.remote.execution.v2.Command;
-import build.bazel.remote.execution.v2.Command.EnvironmentVariable;
 import build.bazel.remote.execution.v2.Compressor;
 import build.bazel.remote.execution.v2.DigestFunction;
 import build.bazel.remote.execution.v2.Directory;
@@ -35,6 +34,7 @@ import build.bazel.remote.execution.v2.ExecuteResponse;
 import build.bazel.remote.execution.v2.ExecutedActionMetadata;
 import build.bazel.remote.execution.v2.ExecutionStage;
 import build.bazel.remote.execution.v2.FileNode;
+import build.bazel.remote.execution.v2.LogFile;
 import build.bazel.remote.execution.v2.OutputDirectory;
 import build.bazel.remote.execution.v2.OutputFile;
 import build.bazel.remote.execution.v2.RequestMetadata;
@@ -63,7 +63,6 @@ import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
-import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.io.ByteStreams;
 import com.google.common.util.concurrent.ListenableFuture;
@@ -84,23 +83,95 @@ import io.grpc.Status;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.PrintStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
-import java.util.stream.StreamSupport;
+import picocli.CommandLine;
+import picocli.CommandLine.Option;
+import picocli.CommandLine.Parameters;
+import picocli.CommandLine.ParentCommand;
 
-class Cat {
+/** Display operations on the buildfarm server. */
+@picocli.CommandLine.Command(
+    name = "bf-cat",
+    mixinStandardHelpOptions = true,
+    description = "Request, retrieve, and display information related to REAPI services",
+    subcommands = {
+      Cat.CatWorkerProfile.class,
+      Cat.CatCapabilities.class,
+      Cat.CatOperations.class,
+      Cat.CatBackplaneStatus.class,
+      Cat.CatMissing.class,
+      Cat.CatOperation.class,
+      Cat.CatWatch.class,
+      Cat.CatActionResult.class,
+      Cat.CatDirectoryTree.class,
+      Cat.CatTreeLayout.class,
+      Cat.CatFile.class,
+      Cat.CatAction.class,
+      Cat.CatQueuedOperation.class,
+      Cat.CatDumpQueuedOperation.class,
+      Cat.CatREDirectoryTree.class,
+      Cat.CatRETreeLayout.class,
+      Cat.CatRECommand.class,
+      Cat.CatDirectory.class,
+      Cat.CatFetch.class,
+      Cat.CatWriteStatus.class,
+    })
+class Cat implements Callable<Integer> {
+  private IndentStream out() {
+    return new IndentStream(0, System.out);
+  }
+
+  private static class IndentStream {
+    private final int level;
+    private final PrintStream out;
+
+    IndentStream(int level, PrintStream out) {
+      this.level = level;
+      this.out = out;
+    }
+
+    IndentStream push() {
+      return new IndentStream(level + 1, out);
+    }
+
+    void println(String s) {
+      out.println(Strings.repeat("  ", level) + s);
+    }
+
+    void format(String format, Object... args) {
+      out.format(Strings.repeat("  ", level) + format, args);
+      out.println();
+    }
+  }
+
+  @Parameters(index = "0", description = CliConstants.BUILDFARM_HOST)
+  String host;
+
+  @Parameters(index = "1", description = CliConstants.INSTANCE_NAME)
+  String instanceName;
+
+  @Option(
+      names = {"-t", "--timeout"},
+      description = "Limit overall request context to timeout (seconds), default ${DEFAULT-VALUE}",
+      defaultValue = "10")
+  private int timeoutSeconds;
+
   private static void printCapabilities(ServerCapabilities capabilities) {
     System.out.println(capabilities);
   }
 
-  private static void printAction(ByteString actionBlob, DigestFunction.Value digestFunction) {
+  private static void printAction(
+      ByteString actionBlob, DigestFunction.Value digestFunction, IndentStream out) {
     Action action;
     try {
       action = Action.parseFrom(actionBlob);
@@ -108,33 +179,28 @@ class Cat {
       System.out.println("Not an action");
       return;
     }
-    printAction(0, action, digestFunction);
+    printAction(out, action, digestFunction);
   }
 
-  private static void printAction(int level, Action action, DigestFunction.Value digestFunction) {
-    indentOut(
-        level,
-        "Command Digest: Command "
-            + DigestUtil.toString(
-                DigestUtil.fromDigest(action.getCommandDigest(), digestFunction)));
-    indentOut(
-        level,
-        "Input Root Digest: Directory "
-            + DigestUtil.toString(
-                DigestUtil.fromDigest(action.getInputRootDigest(), digestFunction)));
-    indentOut(level, "DoNotCache: " + (action.getDoNotCache() ? "true" : "false"));
+  private static void printAction(
+      IndentStream out, Action action, DigestFunction.Value digestFunction) {
+    out.format(
+        "Command Digest: Command %s",
+        DigestUtil.toString(DigestUtil.fromDigest(action.getCommandDigest(), digestFunction)));
+    out.format(
+        "Input Root Digest: Directory %s",
+        DigestUtil.toString(DigestUtil.fromDigest(action.getInputRootDigest(), digestFunction)));
+    out.format("DoNotCache: %b", action.getDoNotCache());
     if (action.hasTimeout()) {
-      indentOut(
-          level,
-          "Timeout: "
-              + (action.getTimeout().getSeconds() + action.getTimeout().getNanos() / 1e9)
-              + "s");
+      out.format(
+          "Timeout: %gs",
+          (action.getTimeout().getSeconds() + action.getTimeout().getNanos() / 1e9));
     }
-    indentOut(level, "Salt: " + action.getSalt());
-    indentOut(level, "Platform: " + action.getPlatform());
+    out.format("Salt: %s", action.getSalt());
+    out.format("Platform: %s", action.getPlatform());
   }
 
-  private static void printCommand(ByteString commandBlob) {
+  private static void printCommand(ByteString commandBlob, IndentStream out) {
     Command command;
     try {
       command = Command.parseFrom(commandBlob);
@@ -142,35 +208,38 @@ class Cat {
       System.out.println("Not a command");
       return;
     }
-    printCommand(0, command);
+    printCommand(out, command);
   }
 
-  private static void printCommand(int level, Command command) {
+  private static void printCommand(IndentStream out, Command command) {
     for (String outputFile : command.getOutputFilesList()) {
-      indentOut(level, "OutputFile: " + outputFile);
+      out.format("OutputFile: %s", outputFile);
     }
     for (String outputDirectory : command.getOutputDirectoriesList()) {
-      indentOut(level, "OutputDirectory: " + outputDirectory);
+      out.format("OutputDirectory: %s", outputDirectory);
     }
-    // FIXME platform
-    indentOut(level, "Arguments: ('" + String.join("', '", command.getArgumentsList()) + "')");
+    out.format("Arguments: ('%s')", String.join("', '", command.getArgumentsList()));
     if (!command.getEnvironmentVariablesList().isEmpty()) {
-      indentOut(level, "Environment Variables:");
-      for (EnvironmentVariable env : command.getEnvironmentVariablesList()) {
-        indentOut(level, "  " + env.getName() + "='" + env.getValue() + "'");
+      out.println("Environment Variables:");
+      for (Command.EnvironmentVariable env : command.getEnvironmentVariablesList()) {
+        out.push().format("%s='%s'", env.getName(), env.getValue());
       }
     }
-    indentOut(level, "Platform: " + command.getPlatform());
-    indentOut(level, "WorkingDirectory: " + command.getWorkingDirectory());
-  }
-
-  private static void indentOut(int level, String msg) {
-    System.out.println(Strings.repeat("  ", level) + msg);
+    if (!command.getPlatform().getPropertiesList().isEmpty()) {
+      out.println("Platform:");
+      for (build.bazel.remote.execution.v2.Platform.Property property :
+          command.getPlatform().getPropertiesList()) {
+        out.push().format("%s='%s'", property.getName(), property.getValue());
+      }
+    } else {
+      out.println("Platform: (none)");
+    }
+    out.format("WorkingDirectory: %s", command.getWorkingDirectory());
   }
 
   @SuppressWarnings("ConstantConditions")
   private static void printActionResult(
-      ActionResult result, DigestFunction.Value digestFunction, int indentLevel) {
+      ActionResult result, DigestFunction.Value digestFunction, IndentStream out) {
     for (OutputFile outputFile : result.getOutputFilesList()) {
       String attrs = "";
       if (outputFile.getIsExecutable()) {
@@ -179,123 +248,112 @@ class Cat {
       if (attrs.length() != 0) {
         attrs = " (" + attrs + ")";
       }
-      indentOut(
-          indentLevel,
-          "Output File: "
-              + outputFile.getPath()
-              + attrs
-              + " File "
-              + DigestUtil.toString(DigestUtil.fromDigest(outputFile.getDigest(), digestFunction)));
+      out.format(
+          "Output File: %s%s File %s",
+          outputFile.getPath(),
+          attrs,
+          DigestUtil.toString(DigestUtil.fromDigest(outputFile.getDigest(), digestFunction)));
     }
     for (OutputDirectory outputDirectory : result.getOutputDirectoriesList()) {
-      indentOut(
-          indentLevel,
-          "Output Directory: "
-              + outputDirectory.getPath()
-              + " Directory "
-              + DigestUtil.toString(
-                  DigestUtil.fromDigest(outputDirectory.getTreeDigest(), digestFunction)));
+      out.format(
+          "Output Directory: %s Directory %s",
+          outputDirectory.getPath(),
+          DigestUtil.toString(
+              DigestUtil.fromDigest(outputDirectory.getTreeDigest(), digestFunction)));
     }
-    indentOut(indentLevel, "Exit Code: " + result.getExitCode());
+    out.format("Exit Code: %d", result.getExitCode());
     if (!result.getStdoutRaw().isEmpty()) {
-      indentOut(indentLevel, "Stdout: " + result.getStdoutRaw().toStringUtf8());
+      out.format("Stdout: %s", result.getStdoutRaw().toStringUtf8());
     }
     if (result.hasStdoutDigest()) {
-      indentOut(
-          indentLevel,
-          "Stdout Digest: "
-              + DigestUtil.toString(
-                  DigestUtil.fromDigest(result.getStdoutDigest(), digestFunction)));
+      out.format(
+          "Stdout Digest: %s",
+          DigestUtil.toString(DigestUtil.fromDigest(result.getStdoutDigest(), digestFunction)));
     }
     if (!result.getStderrRaw().isEmpty()) {
-      indentOut(indentLevel, "Stderr: " + result.getStderrRaw().toStringUtf8());
+      out.format("Stderr: %s", result.getStderrRaw().toStringUtf8());
     }
     if (result.hasStderrDigest()) {
-      indentOut(
-          indentLevel,
-          "Stderr Digest: "
-              + DigestUtil.toString(
-                  DigestUtil.fromDigest(result.getStderrDigest(), digestFunction)));
+      out.format(
+          "Stderr Digest: %s",
+          DigestUtil.toString(DigestUtil.fromDigest(result.getStderrDigest(), digestFunction)));
     }
     if (result.hasExecutionMetadata()) {
-      indentOut(indentLevel, "ExecutionMetadata:");
-      printExecutedActionMetadata(result.getExecutionMetadata(), indentLevel + 1);
+      out.println("ExecutionMetadata:");
+      printExecutedActionMetadata(result.getExecutionMetadata(), out.push());
     }
   }
 
-  private static void printWorkerMetadata(WorkerExecutedMetadata metadata, int indentLevel) {
-    indentOut(indentLevel, format("Fetched Bytes: %d", metadata.getFetchedBytes()));
+  private static void printWorkerMetadata(WorkerExecutedMetadata metadata, IndentStream out) {
+    out.format("Fetched Bytes: %d", metadata.getFetchedBytes());
     if (metadata.getLinkedInputDirectoriesCount() > 0) {
-      indentOut(indentLevel, "Linked Input Directories:");
+      out.format("Linked Input Directories:");
+      for (String linkedInputDirectory : metadata.getLinkedInputDirectoriesList()) {
+        out.push().println(linkedInputDirectory);
+      }
     }
-    for (String linkedInputDirectory : metadata.getLinkedInputDirectoriesList()) {
-      indentOut(indentLevel + 1, linkedInputDirectory);
+    if (metadata.getUsageCount() > 0) {
+      for (Map.Entry<String, Long> usage : metadata.getUsageMap().entrySet()) {
+        out.push().format("%s: %d", usage.getKey(), usage.getValue());
+      }
     }
   }
 
   private static void printExecutedActionMetadata(
-      ExecutedActionMetadata metadata, int indentLevel) {
+      ExecutedActionMetadata metadata, IndentStream out) {
     if (!metadata.getWorker().isEmpty()) {
-      indentOut(indentLevel, "Worker: " + metadata.getWorker());
+      out.format("Worker: %s", metadata.getWorker());
     }
     // TODO switch to spans/stalls
     if (metadata.hasQueuedTimestamp()) {
-      indentOut(indentLevel, "Queued At: " + Timestamps.toString(metadata.getQueuedTimestamp()));
+      out.format("Queued At: %s", Timestamps.toString(metadata.getQueuedTimestamp()));
     }
     if (metadata.hasWorkerStartTimestamp()) {
-      indentOut(
-          indentLevel, "Worker Start: " + Timestamps.toString(metadata.getWorkerStartTimestamp()));
+      out.format("Worker Start: %s", Timestamps.toString(metadata.getWorkerStartTimestamp()));
     }
     if (metadata.hasInputFetchStartTimestamp()) {
-      indentOut(
-          indentLevel,
-          "Input Fetch Start: " + Timestamps.toString(metadata.getInputFetchStartTimestamp()));
+      out.format(
+          "Input Fetch Start: %s", Timestamps.toString(metadata.getInputFetchStartTimestamp()));
     }
     if (metadata.hasInputFetchCompletedTimestamp()) {
-      indentOut(
-          indentLevel,
-          "Input Fetch Completed: "
-              + Timestamps.toString(metadata.getInputFetchCompletedTimestamp()));
+      out.format(
+          "Input Fetch Completed: %s",
+          Timestamps.toString(metadata.getInputFetchCompletedTimestamp()));
     }
     if (metadata.hasExecutionStartTimestamp()) {
-      indentOut(
-          indentLevel,
-          "Execution Start: " + Timestamps.toString(metadata.getExecutionStartTimestamp()));
+      out.format("Execution Start: %s", Timestamps.toString(metadata.getExecutionStartTimestamp()));
     }
     if (metadata.hasExecutionCompletedTimestamp()) {
-      indentOut(
-          indentLevel,
-          "Execution Completed: " + Timestamps.toString(metadata.getExecutionCompletedTimestamp()));
+      out.format(
+          "Execution Completed: %s",
+          Timestamps.toString(metadata.getExecutionCompletedTimestamp()));
     }
     if (metadata.hasOutputUploadStartTimestamp()) {
-      indentOut(
-          indentLevel,
-          "Output Upload Start: " + Timestamps.toString(metadata.getOutputUploadStartTimestamp()));
+      out.format(
+          "Output Upload Start: %s", Timestamps.toString(metadata.getOutputUploadStartTimestamp()));
     }
     if (metadata.hasOutputUploadCompletedTimestamp()) {
-      indentOut(
-          indentLevel,
-          "Output Upload Completed: "
-              + Timestamps.toString(metadata.getOutputUploadCompletedTimestamp()));
+      out.format(
+          "Output Upload Completed: %s",
+          Timestamps.toString(metadata.getOutputUploadCompletedTimestamp()));
     }
     if (metadata.hasWorkerCompletedTimestamp()) {
-      indentOut(
-          indentLevel,
+      out.format(
           "Worker Completed: " + Timestamps.toString(metadata.getWorkerCompletedTimestamp()));
     }
     if (metadata.getAuxiliaryMetadataCount() > 0) {
-      indentOut(indentLevel, "Auxiliary Metadata:");
-    }
-    for (Any auxiliary : metadata.getAuxiliaryMetadataList()) {
-      if (auxiliary.is(WorkerExecutedMetadata.class)) {
-        try {
-          printWorkerMetadata(auxiliary.unpack(WorkerExecutedMetadata.class), indentLevel + 1);
-        } catch (InvalidProtocolBufferException e) {
-          // unlikely
-          e.printStackTrace();
+      out.println("Auxiliary Metadata:");
+      for (Any auxiliary : metadata.getAuxiliaryMetadataList()) {
+        if (auxiliary.is(WorkerExecutedMetadata.class)) {
+          try {
+            printWorkerMetadata(auxiliary.unpack(WorkerExecutedMetadata.class), out.push());
+          } catch (InvalidProtocolBufferException e) {
+            // unlikely
+            e.printStackTrace();
+          }
+        } else {
+          out.push().format("Unrecognized Metadata: %s", auxiliary);
         }
-      } else {
-        indentOut(indentLevel + 1, "Unrecognized Metadata: " + auxiliary);
       }
     }
   }
@@ -358,7 +416,7 @@ class Cat {
   }
 
   private static void printTreeAt(
-      int indentLevel,
+      IndentStream out,
       Directory directory,
       Map<build.bazel.remote.execution.v2.Digest, Directory> directoriesIndex,
       DigestFunction.Value digestFunction,
@@ -369,12 +427,12 @@ class Cat {
       long weight = directoryWeights.get(dirNode.getDigest());
       String displayName =
           format("%s/ %d (%d%%)", dirNode.getName(), weight, (int) (weight * 100.0 / totalWeight));
-      indentOut(indentLevel, displayName);
+      out.println(displayName);
       if (subDirectory == null) {
-        indentOut(indentLevel + 1, "DIRECTORY MISSING FROM CAS");
+        out.push().println("DIRECTORY MISSING FROM CAS");
       } else {
         printTreeAt(
-            indentLevel + 1,
+            out.push(),
             subDirectory,
             directoriesIndex,
             digestFunction,
@@ -390,26 +448,28 @@ class Cat {
               name,
               fileNode.getIsExecutable() ? "*" : "",
               DigestUtil.toString(DigestUtil.fromDigest(fileNode.getDigest(), digestFunction)));
-      indentOut(indentLevel, displayName);
+      out.println(displayName);
     }
   }
 
   private static void printRETreeLayout(
-      DigestUtil digestUtil, build.bazel.remote.execution.v2.Tree reTree)
+      DigestUtil digestUtil, build.bazel.remote.execution.v2.Tree reTree, IndentStream out)
       throws IOException, InterruptedException {
     Tree tree = reTreeToTree(digestUtil, reTree);
-    printTreeLayout(new ProxyDirectoriesIndex(tree.getDirectoriesMap()), tree.getRootDigest());
+    printTreeLayout(new ProxyDirectoriesIndex(tree.getDirectoriesMap()), tree.getRootDigest(), out);
   }
 
   private static void printTreeLayout(
-      Map<build.bazel.remote.execution.v2.Digest, Directory> directoriesIndex, Digest rootDigest) {
+      Map<build.bazel.remote.execution.v2.Digest, Directory> directoriesIndex,
+      Digest rootDigest,
+      IndentStream out) {
     Map<build.bazel.remote.execution.v2.Digest, Long> directoryWeights = Maps.newHashMap();
     long totalWeight =
         computeDirectoryWeights(
             DigestUtil.toDigest(rootDigest), directoriesIndex, directoryWeights);
 
     printTreeAt(
-        0,
+        out,
         directoriesIndex.get(DigestUtil.toDigest(rootDigest)),
         directoriesIndex,
         rootDigest.getDigestFunction(),
@@ -429,40 +489,43 @@ class Cat {
   }
 
   private static void printREDirectoryTree(
-      DigestUtil digestUtil, build.bazel.remote.execution.v2.Tree reTree) {
+      DigestUtil digestUtil, build.bazel.remote.execution.v2.Tree reTree, IndentStream out) {
     Tree tree = reTreeToTree(digestUtil, reTree);
-    printTree(0, tree, tree.getRootDigest());
+    printTree(out, tree, tree.getRootDigest());
   }
 
-  private static void printDirectoryTree(Instance instance, Digest rootDigest)
+  private static void printDirectoryTree(Instance instance, Digest rootDigest, IndentStream out)
       throws IOException, InterruptedException {
-    printTree(0, fetchTree(instance, rootDigest), rootDigest);
+    printTree(out, fetchTree(instance, rootDigest), rootDigest);
   }
 
-  private static void printTree(int level, Tree tree, Digest rootDigest) {
-    indentOut(level, "Directory (Root): " + rootDigest);
+  private static void printTree(IndentStream out, Tree tree, Digest rootDigest) {
+    out.format("Directory (Root): %s", DigestUtil.toString(rootDigest));
     for (Map.Entry<String, Directory> entry : tree.getDirectoriesMap().entrySet()) {
-      System.out.println("Directory: " + entry.getKey());
-      printDirectory(1, entry.getValue(), rootDigest.getDigestFunction());
+      IndentStream dirOut = out.push();
+      dirOut.format("Directory: %s", entry.getKey());
+      printDirectory(dirOut, entry.getValue(), rootDigest.getDigestFunction());
     }
   }
 
-  private static void printQueuedOperation(ByteString blob, DigestUtil digestUtil) {
+  private static void printQueuedOperation(
+      ByteString blob, DigestUtil digestUtil, IndentStream out) {
     QueuedOperation queuedOperation;
     try {
       queuedOperation = QueuedOperation.parseFrom(blob);
     } catch (InvalidProtocolBufferException e) {
-      System.out.println("Not a QueuedOperation");
+      out.println("Not a QueuedOperation");
       return;
     }
-    System.out.println("QueuedOperation:");
-    System.out.println(
-        "  Action: " + DigestUtil.toString(digestUtil.compute(queuedOperation.getAction())));
-    printAction(2, queuedOperation.getAction(), digestUtil.getDigestFunction());
-    System.out.println("  Command:");
-    printCommand(2, queuedOperation.getCommand());
-    System.out.println("  Tree:");
-    printTree(2, queuedOperation.getTree(), queuedOperation.getTree().getRootDigest());
+    out.println("QueuedOperation:");
+
+    out = out.push();
+    out.println("Action: " + DigestUtil.toString(digestUtil.compute(queuedOperation.getAction())));
+    printAction(out.push(), queuedOperation.getAction(), digestUtil.getDigestFunction());
+    out.println("Command:");
+    printCommand(out.push(), queuedOperation.getCommand());
+    out.println("Tree:");
+    printTree(out.push(), queuedOperation.getTree(), queuedOperation.getTree().getRootDigest());
   }
 
   private static void dumpQueuedOperation(ByteString blob, DigestUtil digestUtil)
@@ -489,7 +552,7 @@ class Cat {
   }
 
   private static void printDirectory(
-      ByteString directoryBlob, DigestFunction.Value digestFunction) {
+      ByteString directoryBlob, DigestFunction.Value digestFunction, IndentStream out) {
     Directory directory;
     try {
       directory = Directory.parseFrom(directoryBlob);
@@ -498,11 +561,11 @@ class Cat {
       return;
     }
 
-    printDirectory(0, directory, digestFunction);
+    printDirectory(out, directory, digestFunction);
   }
 
   private static void printDirectory(
-      int indentLevel, Directory directory, DigestFunction.Value digestFunction) {
+      IndentStream out, Directory directory, DigestFunction.Value digestFunction) {
     boolean filesUnsorted = false;
     String last = "";
     for (FileNode fileNode : directory.getFilesList()) {
@@ -511,12 +574,10 @@ class Cat {
       if (fileNode.getIsExecutable()) {
         displayName = "*" + name + "*";
       }
-      indentOut(
-          indentLevel,
-          "File: "
-              + displayName
-              + " File "
-              + DigestUtil.toString(DigestUtil.fromDigest(fileNode.getDigest(), digestFunction)));
+      out.format(
+          "File: %s File %s",
+          displayName,
+          DigestUtil.toString(DigestUtil.fromDigest(fileNode.getDigest(), digestFunction)));
       if (!filesUnsorted && last.compareTo(name) > 0) {
         filesUnsorted = true;
       } else {
@@ -524,19 +585,16 @@ class Cat {
       }
     }
     if (filesUnsorted) {
-      System.err.println("ERROR: file list is not ordered");
+      out.println("ERROR: file list is not ordered");
     }
 
     boolean directoriesUnsorted = false;
     last = "";
     for (DirectoryNode directoryNode : directory.getDirectoriesList()) {
-      indentOut(
-          indentLevel,
-          "Dir: "
-              + directoryNode.getName()
-              + " Directory "
-              + DigestUtil.toString(
-                  DigestUtil.fromDigest(directoryNode.getDigest(), digestFunction)));
+      out.format(
+          "Dir: %s Directory %s",
+          directoryNode.getName(),
+          DigestUtil.toString(DigestUtil.fromDigest(directoryNode.getDigest(), digestFunction)));
       if (!directoriesUnsorted && last.compareTo(directoryNode.getName()) > 0) {
         directoriesUnsorted = true;
       } else {
@@ -545,11 +603,12 @@ class Cat {
     }
 
     if (directoriesUnsorted) {
-      System.err.println("ERROR: directory list is not ordered");
+      out.println("ERROR: directory list is not ordered");
     }
   }
 
-  private static void listOperations(Instance instance, Iterable<String> args) throws IOException {
+  private static void listOperations(Instance instance, Iterable<String> args, IndentStream out)
+      throws IOException {
     String pageToken = "";
     java.util.Iterator<String> arg = args.iterator();
     String filter = "";
@@ -568,62 +627,79 @@ class Cat {
       System.out.println(pageToken);
       System.out.println("Page size: " + operations.build().size());
       for (Operation operation : operations.build()) {
-        printOperation(operation);
+        printOperation(operation, out);
       }
     } while (!pageToken.equals(Instance.SENTINEL_PAGE_TOKEN));
   }
 
-  private static void printRequestMetadata(RequestMetadata metadata) {
-    System.out.println("ToolDetails:");
-    System.out.println("  ToolName: " + metadata.getToolDetails().getToolName());
-    System.out.println("  ToolVersion: " + metadata.getToolDetails().getToolVersion());
-    System.out.println("ActionId: " + metadata.getActionId());
-    System.out.println("ToolInvocationId: " + metadata.getToolInvocationId());
-    System.out.println("CorrelatedInvocationsId: " + metadata.getCorrelatedInvocationsId());
-    System.out.println("ActionMnemonic: " + metadata.getActionMnemonic());
-    System.out.println("TargetId: " + metadata.getTargetId());
-    System.out.println("ConfigurationId: " + metadata.getConfigurationId());
+  private static void printRequestMetadata(RequestMetadata metadata, IndentStream out) {
+    out.println("ToolDetails:");
+    out.push().println("  ToolName: " + metadata.getToolDetails().getToolName());
+    out.push().println("  ToolVersion: " + metadata.getToolDetails().getToolVersion());
+    out.println("ActionId: " + metadata.getActionId());
+    out.println("ToolInvocationId: " + metadata.getToolInvocationId());
+    out.println("CorrelatedInvocationsId: " + metadata.getCorrelatedInvocationsId());
+    out.println("ActionMnemonic: " + metadata.getActionMnemonic());
+    out.println("TargetId: " + metadata.getTargetId());
+    out.println("ConfigurationId: " + metadata.getConfigurationId());
   }
 
-  private static void printStatus(com.google.rpc.Status status)
+  private static void printStatus(com.google.rpc.Status status, IndentStream out)
       throws InvalidProtocolBufferException {
-    System.out.println("  Code: " + Code.forNumber(status.getCode()));
+    out.println("Code: " + Code.forNumber(status.getCode()));
     if (!status.getMessage().isEmpty()) {
-      System.out.println("  Message: " + status.getMessage());
+      out.println("Message: " + status.getMessage());
     }
     if (status.getDetailsCount() > 0) {
-      System.out.println("  Details:");
+      out.println("Details:");
       for (Any detail : status.getDetailsList()) {
+        IndentStream detailOut = out.push();
         if (detail.is(RetryInfo.class)) {
           RetryInfo retryInfo = detail.unpack(RetryInfo.class);
-          System.out.println(
-              "    RetryDelay: "
+          detailOut.println(
+              "RetryDelay: "
                   + (retryInfo.getRetryDelay().getSeconds()
                       + retryInfo.getRetryDelay().getNanos() / 1000000000.0f));
         } else if (detail.is(PreconditionFailure.class)) {
           PreconditionFailure preconditionFailure = detail.unpack(PreconditionFailure.class);
-          System.out.println("    PreconditionFailure:");
+          detailOut.println("PreconditionFailure:");
           for (PreconditionFailure.Violation violation : preconditionFailure.getViolationsList()) {
-            System.out.println("      Violation: " + violation.getType());
-            System.out.println("        Subject: " + violation.getSubject());
-            System.out.println("        Description: " + violation.getDescription());
+            IndentStream violOut = detailOut.push();
+            violOut.println("Violation: " + violation.getType());
+            violOut = violOut.push();
+            violOut.println("Subject: " + violation.getSubject());
+            violOut.println("Description: " + violation.getDescription());
           }
         } else {
-          System.out.println("    Unknown Detail: " + detail.getTypeUrl());
+          detailOut.push().println("Unknown Detail: " + detail.getTypeUrl());
         }
       }
     }
   }
 
   private static void printExecuteResponse(
-      ExecuteResponse response, DigestFunction.Value digestFunction)
+      ExecuteResponse response, DigestFunction.Value digestFunction, IndentStream out)
       throws InvalidProtocolBufferException {
-    printStatus(response.getStatus());
+    printStatus(response.getStatus(), out);
     if (response.hasResult()) {
-      printActionResult(response.getResult(), digestFunction, 2);
-      System.out.println("  CachedResult: " + (response.getCachedResult() ? "true" : "false"));
+      printActionResult(response.getResult(), digestFunction, out.push());
+      out.format("CachedResult: %b", response.getCachedResult());
     }
-    // FIXME server_logs
+    if (response.getServerLogsCount() > 0) {
+      out.println("Server Logs:");
+      IndentStream logOut = out.push();
+      for (Map.Entry<String, LogFile> entry : response.getServerLogsMap().entrySet()) {
+        LogFile logFile = entry.getValue();
+        logOut.format(
+            "%s: Log %s%s%n",
+            entry.getKey(),
+            DigestUtil.toString(DigestUtil.fromDigest(logFile.getDigest(), digestFunction)),
+            logFile.getHumanReadable() ? " (human-readable)" : "");
+      }
+    }
+    if (!response.getMessage().isEmpty()) {
+      out.println("Message: " + response.getMessage());
+    }
   }
 
   private static ExecuteOperationMetadata executeEntryMetadata(
@@ -635,10 +711,10 @@ class Cat {
         .build();
   }
 
-  private static void printOperation(Operation operation) {
-    System.out.println("Operation: " + operation.getName());
+  private static void printOperation(Operation operation, IndentStream out) {
+    out.println("Operation: " + operation.getName());
     if (operation.getDone()) {
-      System.out.println("Done");
+      out.println("Done");
     }
     DigestFunction.Value digestFunction = DigestFunction.Value.UNKNOWN;
     try {
@@ -671,45 +747,46 @@ class Cat {
         requestMetadata = null;
       }
       if (metadata != null) {
-        printExecutedActionMetadata(metadata.getPartialExecutionMetadata(), 1);
-        System.out.println("Metadata:");
-        System.out.println("  Stage: " + metadata.getStage());
+        printExecutedActionMetadata(metadata.getPartialExecutionMetadata(), out.push());
+        out.println("Metadata:");
+        IndentStream metadataOut = out.push();
+        metadataOut.println("Stage: " + metadata.getStage());
         digestFunction = metadata.getDigestFunction();
-        System.out.println(
-            "  Action: "
+        metadataOut.println(
+            "Action: "
                 + DigestUtil.toString(
                     DigestUtil.fromDigest(metadata.getActionDigest(), digestFunction)));
-        System.out.println("  Stdout Stream: " + metadata.getStdoutStreamName());
-        System.out.println("  Stderr Stream: " + metadata.getStderrStreamName());
+        metadataOut.println("Stdout Stream: " + metadata.getStdoutStreamName());
+        metadataOut.println("Stderr Stream: " + metadata.getStderrStreamName());
       }
       if (requestMetadata != null) {
-        printRequestMetadata(requestMetadata);
+        printRequestMetadata(requestMetadata, out);
       }
     } catch (InvalidProtocolBufferException e) {
-      // System.out.println("  UNKNOWN TYPE: " + e.getMessage());
+      out.push().println("  UNKNOWN TYPE: " + e.getMessage());
     }
     if (operation.getDone()) {
       switch (operation.getResultCase()) {
         case RESPONSE:
-          System.out.println("Response:");
+          out.println("Response:");
           try {
             printExecuteResponse(
-                operation.getResponse().unpack(ExecuteResponse.class), digestFunction);
+                operation.getResponse().unpack(ExecuteResponse.class), digestFunction, out.push());
           } catch (InvalidProtocolBufferException e) {
-            System.out.println("  UNKNOWN RESPONSE TYPE: " + operation.getResponse());
+            out.push().println("  UNKNOWN RESPONSE TYPE: " + operation.getResponse());
           }
           break;
         case ERROR:
-          System.out.println("Error: " + Code.forNumber(operation.getError().getCode()));
+          out.println("Error: " + Code.forNumber(operation.getError().getCode()));
           break;
         default:
-          System.out.println("  UNKNOWN RESULT!");
+          out.push().println("  UNKNOWN RESULT!");
           break;
       }
     }
   }
 
-  private static void watchOperation(Instance instance, String operationName)
+  private static void watchOperation(Instance instance, String operationName, IndentStream out)
       throws InterruptedException {
     // need to build name
     try {
@@ -721,19 +798,12 @@ class Cat {
                 if (operation == null) {
                   throw Status.NOT_FOUND.asRuntimeException();
                 }
-                printOperation(operation);
+                printOperation(operation, out);
               })
           .get();
     } catch (ExecutionException e) {
       e.getCause().printStackTrace();
     }
-  }
-
-  static int deadlineSecondsForType(String type) {
-    if (type.equals("Watch") || type.equals("Execute")) {
-      return 60 * 60 * 24;
-    }
-    return 10;
   }
 
   private static void fetch(Instance instance, Iterable<String> uris) throws Exception {
@@ -879,28 +949,30 @@ class Cat {
     return Durations.toNanos(d) / (1000.0f * 1000.0f);
   }
 
-  public static void main(String[] args) throws Exception {
-    if (args.length < 3) {
-      usage();
-      System.exit(1);
-    }
+  @Override
+  public Integer call() {
+    // Parent command: print usage if no subcommand given
+    CommandLine.usage(this, System.err);
+    return 0;
+  }
 
-    String host = args[0];
-    String instanceName = args[1];
-    String type = args[2];
-    main(host, instanceName, type, Iterables.skip(Lists.newArrayList(args), 3));
+  Instance createInstance() {
+    ManagedChannel channel = createChannel(host);
+    return new StubInstance(instanceName, "bf-cat", channel, Durations.fromSeconds(10));
   }
 
   @SuppressWarnings("ThrowFromFinallyBlock")
-  private static void main(String host, String instanceName, String type, Iterable<String> args)
-      throws Exception {
+  static int runWithDeadline(int timeoutSeconds, Callable<Integer> action) throws Exception {
+    if (timeoutSeconds <= 0) {
+      return action.call();
+    }
+
     ScheduledExecutorService service = newSingleThreadScheduledExecutor();
     Context.CancellableContext ctx =
-        Context.current()
-            .withDeadlineAfter(deadlineSecondsForType(type), TimeUnit.SECONDS, service);
+        Context.current().withDeadlineAfter(timeoutSeconds, TimeUnit.SECONDS, service);
     Context prevContext = ctx.attach();
     try {
-      cancellableMain(host, instanceName, type, args);
+      return action.call();
     } finally {
       ctx.cancel(null);
       ctx.detach(prevContext);
@@ -910,423 +982,657 @@ class Cat {
     }
   }
 
-  abstract static class CatCommand {
-    public abstract void run(Instance instance, Iterable<String> args) throws Exception;
+  @picocli.CommandLine.Command(
+      name = "WorkerProfile",
+      mixinStandardHelpOptions = true,
+      description = "Worker Status including Execution and CAS statistics")
+  static class CatWorkerProfile implements Callable<Integer> {
+    @ParentCommand private Cat parent;
 
-    public abstract String description();
-
-    public String name() {
-      return getClass().getSimpleName();
-    }
-  }
-
-  static class Fetch extends CatCommand {
-    @Override
-    public String description() {
-      return "Request an url fetch via the assets API";
-    }
+    @Parameters(arity = "0..*", description = "Worker names")
+    private List<String> names;
 
     @Override
-    public void run(Instance instance, Iterable<String> args) throws Exception {
-      fetch(instance, args);
-    }
-  }
-
-  static class WriteStatus extends CatCommand {
-    @Override
-    public String description() {
-      return "Retrieve write status";
+    public Integer call() throws Exception {
+      return runWithDeadline(parent.timeoutSeconds, this::run);
     }
 
-    @Override
-    public void run(Instance instance, Iterable<String> args) throws Exception {
-      for (String resourceName : args) {
-        UploadBlobRequest request = parseUploadBlobRequest(resourceName);
-        Write write =
-            instance.getBlobWrite(
-                request.getBlob().getCompressor(),
-                request.getBlob().getDigest(),
-                UUID.fromString(request.getUuid()),
-                RequestMetadata.getDefaultInstance());
-        System.out.println("resourceName: " + resourceName);
-        System.out.println("committedSize: " + write.getCommittedSize());
-        System.out.println("complete: " + write.isComplete());
-      }
-    }
-  }
-
-  static class WorkerProfile extends CatCommand {
-    @Override
-    public String description() {
-      return "Status including Execution and CAS statistics (Worker only)";
-    }
-
-    @Override
-    public void run(Instance instance, Iterable<String> args) throws Exception {
-      batchWorkerProfiles(instance, args);
-    }
-  }
-
-  static class Capabilities extends CatCommand {
-    @Override
-    public String description() {
-      return "List remote capabilities";
-    }
-
-    @Override
-    public void run(Instance instance, Iterable<String> args) {
-      ServerCapabilities capabilities = instance.getCapabilities();
-      printCapabilities(capabilities);
-    }
-  }
-
-  static class Operations extends CatCommand {
-    @Override
-    public String description() {
-      return "List longrunning operations";
-    }
-
-    @Override
-    public void run(Instance instance, Iterable<String> args) throws Exception {
-      System.out.println("Listing Operations");
-      listOperations(instance, args);
-    }
-  }
-
-  static class BackplaneStatus extends CatCommand {
-    @Override
-    public String description() {
-      return "Acquire backplane status";
-    }
-
-    @Override
-    public void run(Instance instance, Iterable<String> args) {
-      System.out.println(instance.backplaneStatus());
-    }
-  }
-
-  static class Missing extends CatCommand {
-    @Override
-    public String description() {
-      return "Query missing blob [digests...]";
-    }
-
-    @Override
-    public void run(Instance instance, Iterable<String> args) throws Exception {
-      ImmutableList<Digest> digests =
-          StreamSupport.stream(args.spliterator(), false)
-              .map(DigestUtil::parseDigest)
-              .collect(ImmutableList.toImmutableList());
-
-      if (!digests.isEmpty()) {
-        printFindMissing(
-            instance,
-            Iterables.transform(digests, DigestUtil::toDigest),
-            digests.getFirst().getDigestFunction());
-      }
-    }
-  }
-
-  abstract static class OperationsCommand extends CatCommand {
-    @Override
-    public void run(Instance instance, Iterable<String> args) throws Exception {
-      for (String operationName : args) {
-        run(instance, operationName);
-      }
-    }
-
-    protected abstract void run(Instance instance, String operationName) throws Exception;
-  }
-
-  static class CatOperation extends OperationsCommand {
-    @Override
-    public String name() {
-      return "Operation";
-    }
-
-    @Override
-    public String description() {
-      return "Current status of Operation [names...]";
-    }
-
-    @Override
-    protected void run(Instance instance, String operationName) {
-      printOperation(instance.getOperation(operationName));
-    }
-  }
-
-  static class Watch extends OperationsCommand {
-    @Override
-    public String description() {
-      return "Wait for updates on Operation [names...] until it is completed";
-    }
-
-    @Override
-    protected void run(Instance instance, String operationName) throws Exception {
-      watchOperation(instance, operationName);
-    }
-  }
-
-  abstract static class DigestsCommand extends CatCommand {
-    @Override
-    public void run(Instance instance, Iterable<String> args) throws Exception {
-      for (Digest digest :
-          StreamSupport.stream(args.spliterator(), false)
-              .map(DigestUtil::parseDigest)
-              .collect(Collectors.toList())) {
-        run(instance, digest);
-      }
-    }
-
-    protected abstract void run(Instance instance, Digest digest) throws Exception;
-  }
-
-  static class CatActionResult extends DigestsCommand {
-    @Override
-    public String name() {
-      return "ActionResult";
-    }
-
-    @Override
-    public String description() {
-      return "Get results of Action [digests...] from the ActionCache";
-    }
-
-    @Override
-    protected void run(Instance instance, Digest digest) throws Exception {
-      ActionResult actionResult =
-          instance
-              .getActionResult(DigestUtil.asActionKey(digest), RequestMetadata.getDefaultInstance())
-              .get();
-      if (actionResult != null) {
-        printActionResult(actionResult, digest.getDigestFunction(), 0);
-      } else {
-        System.out.println("ActionResult not found for " + DigestUtil.toString(digest));
-      }
-    }
-  }
-
-  static class DirectoryTree extends DigestsCommand {
-    @Override
-    public String description() {
-      return "Simple recursive root Directory [digests...], missing directories will error";
-    }
-
-    @Override
-    protected void run(Instance instance, Digest digest) throws Exception {
-      printDirectoryTree(instance, digest);
-    }
-  }
-
-  static class TreeLayout extends DigestsCommand {
-    @Override
-    public String description() {
-      return "Rich tree layout of root directory [digests...], with weighting and missing"
-          + " tolerance";
-    }
-
-    @Override
-    protected void run(Instance instance, Digest digest) throws Exception {
-      Tree tree = fetchTree(instance, digest);
-      printTreeLayout(new ProxyDirectoriesIndex(tree.getDirectoriesMap()), digest);
-    }
-  }
-
-  static class File extends DigestsCommand {
-    @Override
-    public String description() {
-      return "Raw content of blob [digests...] file (60s time limit)";
-    }
-
-    @Override
-    protected void run(Instance instance, Digest digest) throws Exception {
-      try (InputStream in =
-          instance.newBlobInput(
-              Compressor.Value.IDENTITY,
-              digest,
-              0,
-              60,
-              TimeUnit.SECONDS,
-              RequestMetadata.getDefaultInstance())) {
-        ByteStreams.copy(in, System.out);
-      }
-    }
-  }
-
-  abstract static class BlobCommand extends DigestsCommand {
-    @Override
-    protected void run(Instance instance, Digest digest) throws Exception {
-      run(
-          instance,
-          getBlob(
-              instance, Compressor.Value.IDENTITY, digest, RequestMetadata.getDefaultInstance()),
-          digest.getDigestFunction());
-    }
-
-    protected abstract void run(
-        Instance instance, ByteString blob, DigestFunction.Value digestFunction) throws Exception;
-  }
-
-  static class CatAction extends BlobCommand {
-    @Override
-    public String name() {
-      return "Action";
-    }
-
-    @Override
-    public String description() {
-      return "Definition of Action [digests...]";
-    }
-
-    @Override
-    protected void run(Instance instance, ByteString blob, DigestFunction.Value digestFunction) {
-      printAction(blob, digestFunction);
-    }
-  }
-
-  static class CatQueuedOperation extends BlobCommand {
-    @Override
-    public String name() {
-      return "QueuedOperation";
-    }
-
-    @Override
-    public String description() {
-      return "Definition of prepared operation [digests...] for execution";
-    }
-
-    @Override
-    protected void run(Instance instance, ByteString blob, DigestFunction.Value digestFunction) {
-      printQueuedOperation(blob, new DigestUtil(HashFunction.get(digestFunction)));
-    }
-  }
-
-  static class DumpQueuedOperation extends BlobCommand {
-    @Override
-    public String description() {
-      return "Binary QueuedOperation [digests...] content, suitable for retention in local 'blobs'"
-          + " directory and use with bf-executor";
-    }
-
-    @Override
-    protected void run(Instance instance, ByteString blob, DigestFunction.Value digestFunction)
-        throws Exception {
-      dumpQueuedOperation(blob, new DigestUtil(HashFunction.get(digestFunction)));
-    }
-  }
-
-  static class REDirectoryTree extends BlobCommand {
-    @Override
-    public String description() {
-      return "Vanilla REAPI Tree [digests...] description (NOT buildfarm Tree with index)";
-    }
-
-    @Override
-    protected void run(Instance instance, ByteString blob, DigestFunction.Value digestFunction)
-        throws Exception {
-      printREDirectoryTree(
-          new DigestUtil(HashFunction.get(digestFunction)),
-          build.bazel.remote.execution.v2.Tree.parseFrom(blob));
-    }
-  }
-
-  static class RETreeLayout extends BlobCommand {
-    @Override
-    public String description() {
-      return "Vanilla REAPI Tree [digests...] with rich weighting like TreeLayout";
-    }
-
-    @Override
-    protected void run(Instance instance, ByteString blob, DigestFunction.Value digestFunction)
-        throws Exception {
-      printRETreeLayout(
-          new DigestUtil(HashFunction.get(digestFunction)),
-          build.bazel.remote.execution.v2.Tree.parseFrom(blob));
-    }
-  }
-
-  static class CatRECommand extends BlobCommand {
-    @Override
-    public String name() {
-      return "Command";
-    }
-
-    @Override
-    public String description() {
-      return "Definition of Command [digests...]";
-    }
-
-    @Override
-    protected void run(Instance instance, ByteString blob, DigestFunction.Value digestFunction) {
-      printCommand(blob);
-    }
-  }
-
-  static class CatDirectory extends BlobCommand {
-    @Override
-    public String name() {
-      return "Directory";
-    }
-
-    @Override
-    public String description() {
-      return "Definition of Directory [digests...]";
-    }
-
-    @Override
-    protected void run(Instance instance, ByteString blob, DigestFunction.Value digestFunction) {
-      printDirectory(blob, digestFunction);
-    }
-  }
-
-  static final CatCommand[] commands = {
-    new WorkerProfile(),
-    new Capabilities(),
-    new Operations(),
-    new BackplaneStatus(),
-    new Missing(),
-    new CatOperation(),
-    new Watch(),
-    new CatActionResult(),
-    new DirectoryTree(),
-    new TreeLayout(),
-    new File(),
-    new CatAction(),
-    new CatQueuedOperation(),
-    new DumpQueuedOperation(),
-    new REDirectoryTree(),
-    new RETreeLayout(),
-    new CatRECommand(),
-    new CatDirectory(),
-    new Fetch(),
-    new WriteStatus(),
-  };
-
-  static void usage() {
-    System.err.println("Usage: bf-cat <host:port> <instance-name> <type>");
-    System.err.println("\nRequest, retrieve, and display information related to REAPI services:");
-    for (CatCommand command : commands) {
-      System.err.printf("\t%s\t%s%n", command.name(), command.description());
-    }
-  }
-
-  private static void cancellableMain(
-      String host, String instanceName, String type, Iterable<String> args) throws Exception {
-    ManagedChannel channel = createChannel(host);
-    Instance instance =
-        new StubInstance(instanceName, "bf-cat", channel, Durations.fromSeconds(10));
-    // should do something to match caps against requested digests
-    try {
-      for (CatCommand command : commands) {
-        if (command.name().equals(type)) {
-          command.run(instance, args);
-          return;
+    private int run() throws Exception {
+      Instance instance = parent.createInstance();
+      try {
+        if (names != null && !Iterables.isEmpty(names)) {
+          batchWorkerProfiles(instance, names);
+        } else {
+          printWorkerProfile(instance.getWorkerProfile("").get());
         }
+      } finally {
+        instance.stop();
       }
-      System.err.printf("Unrecognized bf-cat type %s%n", type);
-      usage();
-    } finally {
-      instance.stop();
+      return 0;
     }
+  }
+
+  @picocli.CommandLine.Command(
+      name = "Capabilities",
+      mixinStandardHelpOptions = true,
+      description = "List remote capabilities")
+  static class CatCapabilities implements Callable<Integer> {
+    @ParentCommand private Cat parent;
+
+    @Override
+    public Integer call() throws Exception {
+      return runWithDeadline(parent.timeoutSeconds, this::run);
+    }
+
+    private int run() throws Exception {
+      Instance instance = parent.createInstance();
+      try {
+        ServerCapabilities capabilities = instance.getCapabilities();
+        printCapabilities(capabilities);
+      } finally {
+        instance.stop();
+      }
+      return 0;
+    }
+  }
+
+  @picocli.CommandLine.Command(
+      name = "Operations",
+      mixinStandardHelpOptions = true,
+      description = "List longrunning operations")
+  static class CatOperations implements Callable<Integer> {
+    @ParentCommand private Cat parent;
+
+    @Parameters(arity = "0..*", description = "Filter and name arguments")
+    private List<String> args;
+
+    @Override
+    public Integer call() throws Exception {
+      return runWithDeadline(parent.timeoutSeconds, this::run);
+    }
+
+    private int run() throws Exception {
+      Instance instance = parent.createInstance();
+      try {
+        System.out.println("Listing Operations");
+        listOperations(instance, args != null ? args : ImmutableList.of(), parent.out());
+      } finally {
+        instance.stop();
+      }
+      return 0;
+    }
+  }
+
+  @picocli.CommandLine.Command(
+      name = "BackplaneStatus",
+      mixinStandardHelpOptions = true,
+      description = "Acquire backplane status")
+  static class CatBackplaneStatus implements Callable<Integer> {
+    @ParentCommand private Cat parent;
+
+    @Override
+    public Integer call() throws Exception {
+      return runWithDeadline(parent.timeoutSeconds, this::run);
+    }
+
+    private int run() throws Exception {
+      Instance instance = parent.createInstance();
+      try {
+        System.out.println(instance.backplaneStatus());
+      } finally {
+        instance.stop();
+      }
+      return 0;
+    }
+  }
+
+  @picocli.CommandLine.Command(
+      name = "Missing",
+      mixinStandardHelpOptions = true,
+      description = "Query missing blob [digests...]")
+  static class CatMissing implements Callable<Integer> {
+    @ParentCommand private Cat parent;
+
+    @Parameters(arity = "0..*", description = "Digests to check")
+    private List<String> digestStrings;
+
+    @Override
+    public Integer call() throws Exception {
+      return runWithDeadline(parent.timeoutSeconds, this::run);
+    }
+
+    private int run() throws Exception {
+      Instance instance = parent.createInstance();
+      try {
+        ImmutableList<Digest> digests =
+            (digestStrings != null ? digestStrings : ImmutableList.<String>of())
+                .stream().map(DigestUtil::parseDigest).collect(ImmutableList.toImmutableList());
+
+        if (!digests.isEmpty()) {
+          printFindMissing(
+              instance,
+              Iterables.transform(digests, DigestUtil::toDigest),
+              digests.getFirst().getDigestFunction());
+        }
+      } finally {
+        instance.stop();
+      }
+      return 0;
+    }
+  }
+
+  @picocli.CommandLine.Command(
+      name = "Operation",
+      mixinStandardHelpOptions = true,
+      description = "Current status of Operation [names...]")
+  static class CatOperation implements Callable<Integer> {
+    @ParentCommand private Cat parent;
+
+    @Parameters(arity = "1..*", description = "Operation names")
+    private List<String> operationNames;
+
+    @Override
+    public Integer call() throws Exception {
+      return runWithDeadline(parent.timeoutSeconds, this::run);
+    }
+
+    private int run() throws Exception {
+      Instance instance = parent.createInstance();
+      try {
+        for (String operationName : operationNames) {
+          printOperation(instance.getOperation(operationName), parent.out());
+        }
+      } finally {
+        instance.stop();
+      }
+      return 0;
+    }
+  }
+
+  @picocli.CommandLine.Command(
+      name = "Watch",
+      mixinStandardHelpOptions = true,
+      description = "Wait for updates on Operation [names...] until it is completed")
+  static class CatWatch implements Callable<Integer> {
+    @ParentCommand private Cat parent;
+
+    @Parameters(arity = "1..*", description = "Operation names")
+    private List<String> operationNames;
+
+    @Override
+    public Integer call() throws Exception {
+      return runWithDeadline(parent.timeoutSeconds, this::run);
+    }
+
+    private int run() throws Exception {
+      Instance instance = parent.createInstance();
+      try {
+        for (String operationName : operationNames) {
+          watchOperation(instance, operationName, parent.out());
+        }
+      } finally {
+        instance.stop();
+      }
+      return 0;
+    }
+  }
+
+  @picocli.CommandLine.Command(
+      name = "ActionResult",
+      mixinStandardHelpOptions = true,
+      description = "Get results of Action [digests...] from the ActionCache")
+  static class CatActionResult implements Callable<Integer> {
+    @ParentCommand private Cat parent;
+
+    @Parameters(arity = "1..*", description = "Digests")
+    private List<String> digestStrings;
+
+    @Override
+    public Integer call() throws Exception {
+      return runWithDeadline(parent.timeoutSeconds, this::run);
+    }
+
+    private int run() throws Exception {
+      Instance instance = parent.createInstance();
+      try {
+        for (Digest digest :
+            digestStrings.stream().map(DigestUtil::parseDigest).collect(Collectors.toList())) {
+          ActionResult actionResult =
+              instance
+                  .getActionResult(
+                      DigestUtil.asActionKey(digest), RequestMetadata.getDefaultInstance())
+                  .get();
+          if (actionResult != null) {
+            printActionResult(actionResult, digest.getDigestFunction(), parent.out());
+          } else {
+            System.out.println("ActionResult not found for " + DigestUtil.toString(digest));
+          }
+        }
+      } finally {
+        instance.stop();
+      }
+      return 0;
+    }
+  }
+
+  @picocli.CommandLine.Command(
+      name = "DirectoryTree",
+      mixinStandardHelpOptions = true,
+      description = "Simple recursive root Directory [digests...], missing directories will error")
+  static class CatDirectoryTree implements Callable<Integer> {
+    @ParentCommand private Cat parent;
+
+    @Parameters(arity = "1..*", description = "Digests")
+    private List<String> digestStrings;
+
+    @Override
+    public Integer call() throws Exception {
+      return runWithDeadline(parent.timeoutSeconds, this::run);
+    }
+
+    private int run() throws Exception {
+      Instance instance = parent.createInstance();
+      try {
+        for (Digest digest :
+            digestStrings.stream().map(DigestUtil::parseDigest).collect(Collectors.toList())) {
+          printDirectoryTree(instance, digest, parent.out());
+        }
+      } finally {
+        instance.stop();
+      }
+      return 0;
+    }
+  }
+
+  @picocli.CommandLine.Command(
+      name = "TreeLayout",
+      mixinStandardHelpOptions = true,
+      description =
+          "Rich tree layout of root directory [digests...], with weighting and missing tolerance")
+  static class CatTreeLayout implements Callable<Integer> {
+    @ParentCommand private Cat parent;
+
+    @Parameters(arity = "1..*", description = "Digests")
+    private List<String> digestStrings;
+
+    @Override
+    public Integer call() throws Exception {
+      return runWithDeadline(parent.timeoutSeconds, this::run);
+    }
+
+    private int run() throws Exception {
+      Instance instance = parent.createInstance();
+      try {
+        for (Digest digest :
+            digestStrings.stream().map(DigestUtil::parseDigest).collect(Collectors.toList())) {
+          Tree tree = fetchTree(instance, digest);
+          printTreeLayout(
+              new ProxyDirectoriesIndex(tree.getDirectoriesMap()), digest, parent.out());
+        }
+      } finally {
+        instance.stop();
+      }
+      return 0;
+    }
+  }
+
+  @picocli.CommandLine.Command(
+      name = "File",
+      mixinStandardHelpOptions = true,
+      description = "Raw content of blob [digests...] file (60s time limit)")
+  static class CatFile implements Callable<Integer> {
+    @ParentCommand private Cat parent;
+
+    @Parameters(arity = "1..*", description = "Digests")
+    private List<String> digestStrings;
+
+    @Override
+    public Integer call() throws Exception {
+      return runWithDeadline(parent.timeoutSeconds, this::run);
+    }
+
+    private int run() throws Exception {
+      Instance instance = parent.createInstance();
+      try {
+        for (Digest digest :
+            digestStrings.stream().map(DigestUtil::parseDigest).collect(Collectors.toList())) {
+          try (InputStream in =
+              instance.newBlobInput(
+                  Compressor.Value.IDENTITY,
+                  digest,
+                  0,
+                  60,
+                  TimeUnit.SECONDS,
+                  RequestMetadata.getDefaultInstance())) {
+            ByteStreams.copy(in, System.out);
+          }
+        }
+      } finally {
+        instance.stop();
+      }
+      return 0;
+    }
+  }
+
+  @picocli.CommandLine.Command(
+      name = "Action",
+      mixinStandardHelpOptions = true,
+      description = "Definition of Action [digests...]")
+  static class CatAction implements Callable<Integer> {
+    @ParentCommand private Cat parent;
+
+    @Parameters(arity = "1..*", description = "Digests")
+    private List<String> digestStrings;
+
+    @Override
+    public Integer call() throws Exception {
+      return runWithDeadline(parent.timeoutSeconds, this::run);
+    }
+
+    private int run() throws Exception {
+      Instance instance = parent.createInstance();
+      try {
+        for (Digest digest :
+            digestStrings.stream().map(DigestUtil::parseDigest).collect(Collectors.toList())) {
+          ByteString blob =
+              getBlob(
+                  instance,
+                  Compressor.Value.IDENTITY,
+                  digest,
+                  RequestMetadata.getDefaultInstance());
+          printAction(blob, digest.getDigestFunction(), parent.out());
+        }
+      } finally {
+        instance.stop();
+      }
+      return 0;
+    }
+  }
+
+  @picocli.CommandLine.Command(
+      name = "QueuedOperation",
+      mixinStandardHelpOptions = true,
+      description = "Definition of prepared operation [digests...] for execution")
+  static class CatQueuedOperation implements Callable<Integer> {
+    @ParentCommand private Cat parent;
+
+    @Parameters(arity = "1..*", description = "Digests")
+    private List<String> digestStrings;
+
+    @Override
+    public Integer call() throws Exception {
+      return runWithDeadline(parent.timeoutSeconds, this::run);
+    }
+
+    private int run() throws Exception {
+      Instance instance = parent.createInstance();
+      try {
+        for (Digest digest :
+            digestStrings.stream().map(DigestUtil::parseDigest).collect(Collectors.toList())) {
+          ByteString blob =
+              getBlob(
+                  instance,
+                  Compressor.Value.IDENTITY,
+                  digest,
+                  RequestMetadata.getDefaultInstance());
+          printQueuedOperation(
+              blob, new DigestUtil(HashFunction.get(digest.getDigestFunction())), parent.out());
+        }
+      } finally {
+        instance.stop();
+      }
+      return 0;
+    }
+  }
+
+  @picocli.CommandLine.Command(
+      name = "DumpQueuedOperation",
+      mixinStandardHelpOptions = true,
+      description =
+          "Binary QueuedOperation [digests...] content, suitable for retention in local 'blobs'"
+              + " directory and use with bf-executor")
+  static class CatDumpQueuedOperation implements Callable<Integer> {
+    @ParentCommand private Cat parent;
+
+    @Parameters(arity = "1..*", description = "Digests")
+    private List<String> digestStrings;
+
+    @Override
+    public Integer call() throws Exception {
+      return runWithDeadline(parent.timeoutSeconds, this::run);
+    }
+
+    private int run() throws Exception {
+      Instance instance = parent.createInstance();
+      try {
+        for (Digest digest :
+            digestStrings.stream().map(DigestUtil::parseDigest).collect(Collectors.toList())) {
+          ByteString blob =
+              getBlob(
+                  instance,
+                  Compressor.Value.IDENTITY,
+                  digest,
+                  RequestMetadata.getDefaultInstance());
+          dumpQueuedOperation(blob, new DigestUtil(HashFunction.get(digest.getDigestFunction())));
+        }
+      } finally {
+        instance.stop();
+      }
+      return 0;
+    }
+  }
+
+  @picocli.CommandLine.Command(
+      name = "REDirectoryTree",
+      mixinStandardHelpOptions = true,
+      description = "Vanilla REAPI Tree [digests...] description (NOT buildfarm Tree with index)")
+  static class CatREDirectoryTree implements Callable<Integer> {
+    @ParentCommand private Cat parent;
+
+    @Parameters(arity = "1..*", description = "Digests")
+    private List<String> digestStrings;
+
+    @Override
+    public Integer call() throws Exception {
+      return runWithDeadline(parent.timeoutSeconds, this::run);
+    }
+
+    private int run() throws Exception {
+      Instance instance = parent.createInstance();
+      try {
+        for (Digest digest :
+            digestStrings.stream().map(DigestUtil::parseDigest).collect(Collectors.toList())) {
+          ByteString blob =
+              getBlob(
+                  instance,
+                  Compressor.Value.IDENTITY,
+                  digest,
+                  RequestMetadata.getDefaultInstance());
+          printREDirectoryTree(
+              new DigestUtil(HashFunction.get(digest.getDigestFunction())),
+              build.bazel.remote.execution.v2.Tree.parseFrom(blob),
+              parent.out());
+        }
+      } finally {
+        instance.stop();
+      }
+      return 0;
+    }
+  }
+
+  @picocli.CommandLine.Command(
+      name = "RETreeLayout",
+      mixinStandardHelpOptions = true,
+      description = "Vanilla REAPI Tree [digests...] with rich weighting like TreeLayout")
+  static class CatRETreeLayout implements Callable<Integer> {
+    @ParentCommand private Cat parent;
+
+    @Parameters(arity = "1..*", description = "Digests")
+    private List<String> digestStrings;
+
+    @Override
+    public Integer call() throws Exception {
+      return runWithDeadline(parent.timeoutSeconds, this::run);
+    }
+
+    private int run() throws Exception {
+      Instance instance = parent.createInstance();
+      try {
+        for (Digest digest :
+            digestStrings.stream().map(DigestUtil::parseDigest).collect(Collectors.toList())) {
+          ByteString blob =
+              getBlob(
+                  instance,
+                  Compressor.Value.IDENTITY,
+                  digest,
+                  RequestMetadata.getDefaultInstance());
+          printRETreeLayout(
+              new DigestUtil(HashFunction.get(digest.getDigestFunction())),
+              build.bazel.remote.execution.v2.Tree.parseFrom(blob),
+              parent.out());
+        }
+      } finally {
+        instance.stop();
+      }
+      return 0;
+    }
+  }
+
+  @picocli.CommandLine.Command(
+      name = "Command",
+      mixinStandardHelpOptions = true,
+      description = "Definition of Command [digests...]")
+  static class CatRECommand implements Callable<Integer> {
+    @ParentCommand private Cat parent;
+
+    @Parameters(arity = "1..*", description = "Digests")
+    private List<String> digestStrings;
+
+    @Override
+    public Integer call() throws Exception {
+      return runWithDeadline(parent.timeoutSeconds, this::run);
+    }
+
+    private int run() throws Exception {
+      Instance instance = parent.createInstance();
+      try {
+        for (Digest digest :
+            digestStrings.stream().map(DigestUtil::parseDigest).collect(Collectors.toList())) {
+          ByteString blob =
+              getBlob(
+                  instance,
+                  Compressor.Value.IDENTITY,
+                  digest,
+                  RequestMetadata.getDefaultInstance());
+          printCommand(blob, parent.out());
+        }
+      } finally {
+        instance.stop();
+      }
+      return 0;
+    }
+  }
+
+  @picocli.CommandLine.Command(
+      name = "Directory",
+      mixinStandardHelpOptions = true,
+      description = "Definition of Directory [digests...]")
+  static class CatDirectory implements Callable<Integer> {
+    @ParentCommand private Cat parent;
+
+    @Parameters(arity = "1..*", description = "Digests")
+    private List<String> digestStrings;
+
+    @Override
+    public Integer call() throws Exception {
+      return runWithDeadline(parent.timeoutSeconds, this::run);
+    }
+
+    private int run() throws Exception {
+      Instance instance = parent.createInstance();
+      try {
+        for (Digest digest :
+            digestStrings.stream().map(DigestUtil::parseDigest).collect(Collectors.toList())) {
+          ByteString blob =
+              getBlob(
+                  instance,
+                  Compressor.Value.IDENTITY,
+                  digest,
+                  RequestMetadata.getDefaultInstance());
+          printDirectory(blob, digest.getDigestFunction(), parent.out());
+        }
+      } finally {
+        instance.stop();
+      }
+      return 0;
+    }
+  }
+
+  @picocli.CommandLine.Command(
+      name = "Fetch",
+      mixinStandardHelpOptions = true,
+      description = "Request an url fetch via the assets API")
+  static class CatFetch implements Callable<Integer> {
+    @ParentCommand private Cat parent;
+
+    @Parameters(arity = "1..*", description = "URIs to fetch")
+    private List<String> uris;
+
+    @Override
+    public Integer call() throws Exception {
+      return runWithDeadline(parent.timeoutSeconds, this::run);
+    }
+
+    private int run() throws Exception {
+      Instance instance = parent.createInstance();
+      try {
+        fetch(instance, uris);
+      } finally {
+        instance.stop();
+      }
+      return 0;
+    }
+  }
+
+  @picocli.CommandLine.Command(
+      name = "WriteStatus",
+      mixinStandardHelpOptions = true,
+      description = "Retrieve write status")
+  static class CatWriteStatus implements Callable<Integer> {
+    @ParentCommand private Cat parent;
+
+    @Parameters(arity = "1..*", description = "Resource names")
+    private List<String> resourceNames;
+
+    @Override
+    public Integer call() throws Exception {
+      return runWithDeadline(parent.timeoutSeconds, this::run);
+    }
+
+    private int run() throws Exception {
+      Instance instance = parent.createInstance();
+      try {
+        for (String resourceName : resourceNames) {
+          UploadBlobRequest request = parseUploadBlobRequest(resourceName);
+          Write write =
+              instance.getBlobWrite(
+                  request.getBlob().getCompressor(),
+                  request.getBlob().getDigest(),
+                  UUID.fromString(request.getUuid()),
+                  RequestMetadata.getDefaultInstance());
+          System.out.println("resourceName: " + resourceName);
+          System.out.println("committedSize: " + write.getCommittedSize());
+          System.out.println("complete: " + write.isComplete());
+        }
+      } finally {
+        instance.stop();
+      }
+      return 0;
+    }
+  }
+
+  public static void main(String[] args) {
+    int exitCode = new CommandLine(new Cat()).execute(args);
+    System.exit(exitCode);
   }
 }

@@ -18,17 +18,18 @@ import static build.buildfarm.cas.ContentAddressableStorage.UNLIMITED_ENTRY_SIZE
 import static build.buildfarm.common.Actions.checkPreconditionFailure;
 import static build.buildfarm.common.Errors.VIOLATION_TYPE_INVALID;
 import static build.buildfarm.common.Errors.VIOLATION_TYPE_MISSING;
+import static build.buildfarm.worker.ExecuteActionStage.SHARES_PER_SLOT;
+import static com.google.common.base.Preconditions.checkState;
 import static java.lang.String.format;
 import static java.util.concurrent.TimeUnit.DAYS;
 
-import build.bazel.remote.execution.v2.Action;
 import build.bazel.remote.execution.v2.ActionResult;
 import build.bazel.remote.execution.v2.Command;
 import build.bazel.remote.execution.v2.Compressor;
-import build.bazel.remote.execution.v2.DigestFunction;
 import build.bazel.remote.execution.v2.Directory;
 import build.bazel.remote.execution.v2.ExecutionStage;
 import build.bazel.remote.execution.v2.Platform;
+import build.bazel.remote.execution.v2.RequestMetadata;
 import build.buildfarm.backplane.Backplane;
 import build.buildfarm.cas.ContentAddressableStorage;
 import build.buildfarm.common.Claim;
@@ -43,6 +44,7 @@ import build.buildfarm.common.InputStreamFactory;
 import build.buildfarm.common.LinuxSandboxOptions;
 import build.buildfarm.common.Poller;
 import build.buildfarm.common.ProtoUtils;
+import build.buildfarm.common.Resource;
 import build.buildfarm.common.Size;
 import build.buildfarm.common.SystemProcessors;
 import build.buildfarm.common.Write;
@@ -56,13 +58,15 @@ import build.buildfarm.v1test.Digest;
 import build.buildfarm.v1test.QueueEntry;
 import build.buildfarm.v1test.QueuedOperation;
 import build.buildfarm.v1test.WorkerExecutedMetadata;
+import build.buildfarm.worker.CPULease;
 import build.buildfarm.worker.DequeueMatchEvaluator;
 import build.buildfarm.worker.ExecFileSystem;
 import build.buildfarm.worker.ExecutionPolicies;
+import build.buildfarm.worker.Market;
 import build.buildfarm.worker.MatchListener;
 import build.buildfarm.worker.RetryingMatchListener;
+import build.buildfarm.worker.UserPrincipalLease;
 import build.buildfarm.worker.WorkerContext;
-import build.buildfarm.worker.cgroup.CGroupVersion;
 import build.buildfarm.worker.cgroup.Cpu;
 import build.buildfarm.worker.cgroup.Group;
 import build.buildfarm.worker.cgroup.Mem;
@@ -72,6 +76,7 @@ import build.buildfarm.worker.resources.ResourceLimits;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSetMultimap;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.ListMultimap;
@@ -89,21 +94,28 @@ import io.prometheus.client.Counter;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.file.FileVisitOption;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.attribute.UserPrincipal;
 import java.util.ArrayList;
+import java.util.EnumSet;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.logging.Level;
-import javax.annotation.Nullable;
 import lombok.extern.java.Log;
+import org.jspecify.annotations.Nullable;
 
 @Log
 class ShardWorkerContext implements WorkerContext {
+  private static Set<FileVisitOption> NOFOLLOW_LINKS = EnumSet.noneOf(FileVisitOption.class);
+  private static Set<FileVisitOption> FOLLOW_LINKS = EnumSet.of(FileVisitOption.FOLLOW_LINKS);
+
   static final String EXEC_OWNER_RESOURCE_NAME = "exec-owner";
   private static final Platform.Property EXEC_OWNER_PROPERTY =
       Platform.Property.newBuilder().setName(EXEC_OWNER_RESOURCE_NAME).setValue("1").build();
@@ -126,6 +138,7 @@ class ShardWorkerContext implements WorkerContext {
   private final int reportResultStageWidth;
   private final Backplane backplane;
   private final ExecFileSystem execFileSystem;
+  private final Market market = new Market();
   private final InputStreamFactory inputStreamFactory;
   private final ListMultimap<String, ExecutionPolicy> policies;
   private final Instance instance;
@@ -142,6 +155,8 @@ class ShardWorkerContext implements WorkerContext {
   private final boolean errorOperationRemainingResources;
   private final LocalResourceSet resourceSet;
   private final boolean errorOperationOutputSizeExceeded;
+  private final boolean marketExecution;
+  private final Set<String> ignoreMarketExecutionMnemonics;
   private final boolean provideOwnedClaim;
   private boolean inGracefulShutdown = false;
   private boolean pauseMatch = false;
@@ -149,8 +164,28 @@ class ShardWorkerContext implements WorkerContext {
   private boolean pauseExecute = false;
   private boolean pauseReportResult = false;
 
+  private static final class UserPrincipalResource implements Resource {
+    @Override
+    public void release(int amount) {}
+
+    @Override
+    public int availablePermits() {
+      return 0;
+    }
+
+    @Override
+    public boolean tryAcquire(int amount) {
+      return false;
+    }
+
+    @Override
+    public Claim.Stage stage() {
+      return Claim.Stage.REPORT_RESULT_STAGE;
+    }
+  }
+
   static SetMultimap<String, String> getMatchProvisions(
-      Iterable<ExecutionPolicy> policies, String name, int executeStageWidth) {
+      Iterable<ExecutionPolicy> policies, Iterable<String> workerNames, int executeStageWidth) {
     ImmutableSetMultimap.Builder<String, String> provisions = ImmutableSetMultimap.builder();
     Platform matchPlatform =
         ExecutionPolicies.getMatchPlatform(
@@ -159,12 +194,47 @@ class ShardWorkerContext implements WorkerContext {
       provisions.put(property.getName(), property.getValue());
     }
     provisions.put(PROVISION_CORES_NAME, String.format("%d", executeStageWidth));
-    provisions.put(ExecutionProperties.WORKER, name);
+    for (String workerName : workerNames) {
+      provisions.put(ExecutionProperties.WORKER, workerName);
+    }
     return provisions.build();
   }
 
+  /**
+   * @brief Worker lifetime-persistent Context
+   * @details Intended to manage backplane, CFC exec filesystem, and CAS storage interactions
+   * @param name Name used to identify this worker on executions
+   * @param matchWorkerNames All names where this worker should match Worker platform properties
+   * @param operationPollPeriod Duration between active execution poller runs
+   * @param operationPoller Poller activity on periodic runs
+   * @param inputFetchStageWidth Number of execution slots for concurrent input fetches
+   * @param executeStageWidth Number of execution slots for concurrent action execution
+   * @param reportResultStageWidth Number of execution slots for concurrent result reports/cleanup
+   * @param inputFetchDeadline The duration input fetch must complete in before return to queue
+   * @param backplane A source of truth and reporting for execution and content
+   * @param execFileSystem Manager of execution filesystem presentation
+   * @param market CPU Marketplace for worker-scope trade of cpu shares
+   * @param inputStreamFactory Supplier of CAS streams for reading
+   * @param policies Policies which will/can be applied to executions
+   * @param instance Instance used for ActionResult post and Operation lease reporting
+   * @param defaultActionTimeout Duration if timeout is unspecified per-execution for execute abort
+   * @param maximumActionTimeout Duration above which per-execution timeout is rejected
+   * @param defaultMaxCores The default consumption of execution stage slots per execution
+   * @param limitGlobalExecution Whether to limit the sum of execution cpu utilization to
+   *     executeStageWidth
+   * @param onlyMulticoreTests Whether to respect any cores selection of non-tests
+   * @param allowBringYourOwnContainer Whether an execution may specify a container wrapper for
+   *     execution
+   * @param errorOperationRemainingResources Whether an execution with remaining pids attached to
+   *     its limited resources after exit is an error
+   * @param errorOperationOutputSizeExceeded Whether an execution that exceeds the storage max entry
+   *     size of an output is an error
+   * @param resourceSet The resources available to the worker
+   * @param writer The CAS writer for output content of executions
+   */
   ShardWorkerContext(
       String name,
+      Iterable<String> matchWorkerNames,
       Duration operationPollPeriod,
       OperationPoller operationPoller,
       int inputFetchStageWidth,
@@ -184,10 +254,12 @@ class ShardWorkerContext implements WorkerContext {
       boolean allowBringYourOwnContainer,
       boolean errorOperationRemainingResources,
       boolean errorOperationOutputSizeExceeded,
+      boolean marketExecution,
+      Set<String> ignoreMarketExecutionMnemonics,
       LocalResourceSet resourceSet,
       CasWriter writer) {
     this.name = name;
-    this.matchProvisions = getMatchProvisions(policies, name, executeStageWidth);
+    this.matchProvisions = getMatchProvisions(policies, matchWorkerNames, executeStageWidth);
     this.operationPollPeriod = operationPollPeriod;
     this.operationPoller = operationPoller;
     this.inputFetchStageWidth = inputFetchStageWidth;
@@ -207,8 +279,16 @@ class ShardWorkerContext implements WorkerContext {
     this.allowBringYourOwnContainer = allowBringYourOwnContainer;
     this.errorOperationRemainingResources = errorOperationRemainingResources;
     this.errorOperationOutputSizeExceeded = errorOperationOutputSizeExceeded;
+    this.marketExecution = marketExecution;
+    this.ignoreMarketExecutionMnemonics = ignoreMarketExecutionMnemonics;
     this.resourceSet = resourceSet;
     this.writer = writer;
+
+    checkState(resourceSet.resources.put(CPULease.RESOURCE_NAME, market) == null);
+    checkState(
+        resourceSet.resources.put(UserPrincipalLease.RESOURCE_NAME, new UserPrincipalResource())
+            == null);
+    market.sell(executeStageWidth * SHARES_PER_SLOT);
 
     provideOwnedClaim = this.resourceSet.poolResources.containsKey(EXEC_OWNER_RESOURCE_NAME);
   }
@@ -222,6 +302,11 @@ class ShardWorkerContext implements WorkerContext {
             /*options.experimentalRemoteRetryJitter=*/ 0.1,
             /*options.experimentalRemoteRetryMaxAttempts=*/ 5),
         Retrier.REDIS_IS_RETRIABLE);
+  }
+
+  @Override
+  public Market market() {
+    return market;
   }
 
   @Override
@@ -242,6 +327,12 @@ class ShardWorkerContext implements WorkerContext {
   @Override
   public boolean shouldErrorOperationOnRemainingResources() {
     return errorOperationRemainingResources;
+  }
+
+  @Override
+  public boolean shouldMarketExecution(RequestMetadata requestMetadata) {
+    return marketExecution
+        && !ignoreMarketExecutionMnemonics.contains(requestMetadata.getActionMnemonic());
   }
 
   @Override
@@ -308,7 +399,6 @@ class ShardWorkerContext implements WorkerContext {
     return ProtoUtils.parseQueuedOperation(queuedOperationBlob, queueEntry);
   }
 
-  // FIXME make OwnedClaim with owner
   // how will this play out with persistent workers, should we have one per user?
   private @Nullable Claim acquireClaim(Platform platform) {
     // expand platform requirements with exec owner
@@ -326,34 +416,13 @@ class ShardWorkerContext implements WorkerContext {
           continue;
         }
         String name = (String) Iterables.getOnlyElement(pool.getValue());
-
-        return new Claim() {
-          UserPrincipal owner = execFileSystem.getOwner(name);
-
-          @Override
-          public void release(Claim.Stage stage) {
-            claim.release(stage);
-          }
-
-          @Override
-          public void release() {
-            owner = null;
-            claim.release();
-          }
-
-          @Override
-          public UserPrincipal owner() {
-            if (owner != null) {
-              return owner;
-            }
-            return claim.owner();
-          }
-
-          @Override
-          public Iterable<Entry<String, List<Object>>> getPools() {
-            return claim.getPools();
-          }
-        };
+        UserPrincipalLease userPrincipalLease =
+            new UserPrincipalLease(
+                UserPrincipalLease.RESOURCE_NAME,
+                /* amount= */ 1,
+                Claim.Stage.REPORT_RESULT_STAGE,
+                execFileSystem.getOwner(name));
+        claim.add(userPrincipalLease);
       }
       // claim was not provided with owner name value
     }
@@ -404,11 +473,9 @@ class ShardWorkerContext implements WorkerContext {
   /** wait until matching should occur, false return indicates that we are shutting down */
   private boolean waitToMatch() throws InterruptedException {
     ContentAddressableStorage storage = execFileSystem.getStorage();
-    synchronized (storage) {
-      // we may want to get interrupted when match is paused
-      while (!inGracefulShutdown && storage.isReadOnly()) {
-        storage.waitForWritable(java.time.Duration.ofSeconds(1));
-      }
+    // we may want to get interrupted when match is paused
+    while (!inGracefulShutdown && storage.isReadOnly()) {
+      storage.waitForWritable(java.time.Duration.ofSeconds(1));
     }
     return !inGracefulShutdown;
   }
@@ -706,9 +773,10 @@ class ShardWorkerContext implements WorkerContext {
                         + "the maximum size of an entry");
           }
         };
-    TreeWalker treeWalker =
-        new TreeWalker(configs.getWorker().isCreateSymlinkOutputs(), digestUtil, fileObserver);
-    Files.walkFileTree(outputDirPath, treeWalker);
+    Set<FileVisitOption> options =
+        configs.getWorker().isCreateSymlinkOutputs() ? NOFOLLOW_LINKS : FOLLOW_LINKS;
+    TreeWalker treeWalker = new TreeWalker(digestUtil, fileObserver);
+    Files.walkFileTree(outputDirPath, options, Integer.MAX_VALUE, treeWalker);
     ByteString treeBlob = treeWalker.getTree().toByteString();
     Digest treeDigest = digestUtil.compute(treeBlob);
     insertBlob(treeDigest, treeBlob);
@@ -784,20 +852,13 @@ class ShardWorkerContext implements WorkerContext {
   public Path createExecDir(
       String operationName,
       Map<build.bazel.remote.execution.v2.Digest, Directory> directoriesIndex,
-      DigestFunction.Value digestFunction,
-      Action action,
+      Digest inputRootDigest,
       Command command,
       @Nullable UserPrincipal owner,
       WorkerExecutedMetadata.Builder workerExecutedMetadata)
       throws IOException, InterruptedException {
     return execFileSystem.createExecDir(
-        operationName,
-        directoriesIndex,
-        digestFunction,
-        action,
-        command,
-        owner,
-        workerExecutedMetadata);
+        operationName, directoriesIndex, inputRootDigest, command, owner, workerExecutedMetadata);
   }
 
   // might want to split for removeDirectory and decrement references to avoid removing for streamed
@@ -808,11 +869,11 @@ class ShardWorkerContext implements WorkerContext {
   }
 
   @Override
-  public void blacklistAction(String actionId) throws IOException, InterruptedException {
+  public void blocklistAction(String actionId) throws IOException, InterruptedException {
     createBackplaneRetrier()
         .execute(
             () -> {
-              backplane.blacklistAction(actionId);
+              backplane.blocklistAction(actionId);
               return null;
             });
   }
@@ -844,11 +905,12 @@ class ShardWorkerContext implements WorkerContext {
   }
 
   boolean shouldLimitCoreUsage() {
-    return limitGlobalExecution || onlyMulticoreTests || defaultMaxCores > 0;
+    return marketExecution || limitGlobalExecution || onlyMulticoreTests || defaultMaxCores > 0;
   }
 
   @Override
   public void createExecutionLimits() {
+    market.start();
     if (shouldLimitCoreUsage() && configs.getWorker().getSandboxSettings().isAlwaysUseCgroups()) {
       createOperationExecutionLimits();
     }
@@ -879,6 +941,12 @@ class ShardWorkerContext implements WorkerContext {
       try {
         operationsGroup.getCpu().close();
         executionsGroup.getCpu().close();
+        try {
+          market.stop();
+        } catch (InterruptedException e) {
+          log.log(Level.SEVERE, "market await shutdown interrupted", e);
+          Thread.currentThread().interrupt();
+        }
       } catch (IOException e) {
         throw new RuntimeException(e);
       }
@@ -902,10 +970,9 @@ class ShardWorkerContext implements WorkerContext {
   public ResourceLimits commandExecutionSettings(Command command) {
     return ResourceDecider.decideResourceLimitations(
         command,
-        name,
         defaultMaxCores,
         onlyMulticoreTests,
-        limitGlobalExecution,
+        marketExecution || limitGlobalExecution,
         getExecuteStageWidth(),
         allowBringYourOwnContainer,
         configs.getWorker().getSandboxSettings());
@@ -935,6 +1002,14 @@ class ShardWorkerContext implements WorkerContext {
             public boolean isReferenced() {
               return false;
             }
+
+            @Override
+            public Map<String, Long> sample() {
+              return ImmutableMap.of();
+            }
+
+            @Override
+            public void setCpu(int cpu_us) {}
           };
     }
 
@@ -956,28 +1031,11 @@ class ShardWorkerContext implements WorkerContext {
     if (configs.getWorker().getSandboxSettings().isAlwaysUseAsNobody() || limits.fakeUsername) {
       arguments.add(configs.getExecutionWrappers().getAsNobody());
     }
-
-    if (limits.time.skipSleep) {
-      arguments.add(configs.getExecutionWrappers().getSkipSleep());
-
-      // we set these values very high because we want sleep calls to return immediately.
-      arguments.add("90000000"); // delay factor
-      arguments.add("90000000"); // time factor
-      arguments.add(configs.getExecutionWrappers().getSkipSleepPreload());
-
-      if (limits.time.timeShift != 0) {
-        arguments.add(configs.getExecutionWrappers().getDelay());
-        arguments.add(String.valueOf(limits.time.timeShift));
-      }
-    }
     return resource;
   }
 
   private String getCgroups() {
-    if (Group.VERSION == CGroupVersion.CGROUPS_V2) {
-      return configs.getExecutionWrappers().getCgroups2();
-    }
-    return configs.getExecutionWrappers().getCgroups1();
+    return configs.getExecutionWrappers().getCgroups2();
   }
 
   IOResource limitSpecifiedExecution(
@@ -1177,6 +1235,24 @@ class ShardWorkerContext implements WorkerContext {
           }
         }
         return false;
+      }
+
+      @Override
+      public Map<String, Long> sample() {
+        Map<String, Long> sample = new HashMap<>();
+        for (IOResource resource : resources) {
+          sample.putAll(resource.sample());
+        }
+        return sample;
+      }
+
+      @Override
+      public void setCpu(int cpu_us) throws IOException {
+        for (IOResource resource : resources) {
+          if (resource instanceof Cpu) {
+            resource.setCpu(cpu_us);
+          }
+        }
       }
     };
   }

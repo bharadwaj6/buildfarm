@@ -14,16 +14,16 @@ jobs:
     name: Build Buildfarm Images
     runs-on: ubuntu-latest
     steps:
-    - uses: bazel-contrib/setup-bazel@4fd964a13a440a8aeb0be47350db2fc640f19ca8   # 0.15.0
+    - uses: bazel-contrib/setup-bazel@c5acdfb288317d0b5c0bbd7a396a3dc868bb0f86   # 0.19.0
       with:
           # Avoid downloading Bazel every time.
         bazelisk-cache: true
 
     - name: Checkout
-      uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8   # v5.0.0
+      uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0   # v7.0.0
 
     - name: Login to Bazelbuild Docker Hub
-      uses: docker/login-action@184bdaa0721073962dff0199f1fb9940f07167d1   # v3.5.0
+      uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee   # v4.2.0
       with:
         username: ${{ secrets.BAZELBUILD_DOCKERHUB_USERNAME }}
         password: ${{ secrets.BAZELBUILD_DOCKERHUB_TOKEN }}

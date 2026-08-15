@@ -34,6 +34,14 @@ server:
     tag: ""
   replicaCount: 1
 
+  javaToolOptions: >-
+    -XX:+UseContainerSupport
+    -XX:MaxRAMPercentage=80.0
+    -XX:+UseStringDeduplication
+    -XX:+UseCompressedOops
+    -XX:+HeapDumpOnOutOfMemoryError
+    -Djava.util.logging.config.file=/server-log-props/logging.properties
+
   livenessProbe:
     grpc:
       port: 8980
@@ -161,6 +169,14 @@ shardWorker:
             type: Utilization
             averageUtilization: 50
     targetCPUUtilizationPercentage: 50 # effective only in `v1`
+  
+  javaToolOptions: >-
+    -XX:+UseContainerSupport
+    -XX:MaxRAMPercentage=80.0
+    -XX:+UseStringDeduplication
+    -XX:+UseCompressedOops
+    -XX:+HeapDumpOnOutOfMemoryError
+    -Djava.util.logging.config.file=/shard-worker-log-props/logging.properties
 
   livenessProbe:
     grpc:
@@ -203,7 +219,7 @@ shardWorker:
   tolerations: []
   affinity: {}
 
-  ## Security Context
+  ## Security Context (applied at both pod and container level)
   ## https://kubernetes.io/docs/tasks/configure-pod-container/security-context/
   ##
   securityContext: {}
@@ -284,6 +300,14 @@ execWorker:
             type: Utilization
             averageUtilization: 50
     targetCPUUtilizationPercentage: 50 # effective only in `v1`
+
+  javaToolOptions: >-
+    -XX:+UseContainerSupport
+    -XX:MaxRAMPercentage=80.0
+    -XX:+UseStringDeduplication
+    -XX:+UseCompressedOops
+    -XX:+HeapDumpOnOutOfMemoryError
+    -Djava.util.logging.config.file=/exec-worker-log-props/logging.properties
 
   livenessProbe:
     grpc:
@@ -393,6 +417,14 @@ redis:
     enabled: false
   replica:
     replicaCount: 1
+  ## Bitnami relocated free public images from `bitnami/*` to `bitnamilegacy/*`
+  ## in late 2025; the original `bitnami/redis` tags referenced by this pinned
+  ## subchart (~18.14.2) no longer resolve. Point at the legacy mirror.
+  image:
+    repository: bitnamilegacy/redis
+  sentinel:
+    image:
+      repository: bitnamilegacy/redis-sentinel
 
 externalRedis:
   uri: "redis://localhost:6379"

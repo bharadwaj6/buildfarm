@@ -22,7 +22,6 @@ import static com.google.common.util.concurrent.Futures.transformAsync;
 import static com.google.common.util.concurrent.MoreExecutors.listeningDecorator;
 import static java.util.Collections.synchronizedList;
 
-import build.bazel.remote.execution.v2.Action;
 import build.bazel.remote.execution.v2.Command;
 import build.bazel.remote.execution.v2.DigestFunction;
 import build.bazel.remote.execution.v2.Directory;
@@ -51,16 +50,18 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.Stack;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.regex.Pattern;
-import javax.annotation.Nullable;
 import lombok.extern.java.Log;
+import org.jspecify.annotations.Nullable;
 
 @Log
 public class CFCLinkExecFileSystem extends CFCExecFileSystem {
@@ -161,53 +162,91 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
     }
   }
 
-  private static Iterator<String> directoriesIterator(
-      build.bazel.remote.execution.v2.Digest digest,
-      Map<build.bazel.remote.execution.v2.Digest, Directory> directoriesIndex) {
-    Directory root = directoriesIndex.get(digest);
-    return new Iterator<>() {
-      boolean atEnd = root.getDirectoriesCount() == 0;
-      Stack<String> path = new Stack<>();
-      Stack<Iterator<DirectoryNode>> route = new Stack<>();
-      Iterator<DirectoryNode> current = root.getDirectoriesList().iterator();
+  private static final class DirectoryIterator implements Iterator<String> {
+    private static final class Frame {
+      private final String prefix;
+      private final Iterator<DirectoryNode> directories;
 
-      @Override
-      public boolean hasNext() {
-        return !atEnd;
+      private Frame(String prefix, Iterator<DirectoryNode> directories) {
+        this.prefix = prefix;
+        this.directories = directories;
       }
+    }
 
-      @Override
-      public String next() {
-        String nextPath;
-        DirectoryNode next = current.next();
-        String name = next.getName();
-        path.push(name);
-        nextPath = String.join("/", path);
-        build.bazel.remote.execution.v2.Digest digest = next.getDigest();
+    private final Map<build.bazel.remote.execution.v2.Digest, Directory> directoriesIndex;
+    private final Set<String> ignorePaths;
+    private final Stack<Frame> route = new Stack<>();
+    private String next;
+
+    DirectoryIterator(
+        Directory root,
+        Map<build.bazel.remote.execution.v2.Digest, Directory> directoriesIndex,
+        Set<String> ignorePaths) {
+      this.directoriesIndex = directoriesIndex;
+      this.ignorePaths = ignorePaths;
+      route.push(new Frame("", root.getDirectoriesList().iterator()));
+      advance();
+    }
+
+    @Override
+    public boolean hasNext() {
+      return next != null;
+    }
+
+    private void advance() {
+      next = null;
+      while (!route.isEmpty()) {
+        Frame frame = route.peek();
+        if (!frame.directories.hasNext()) {
+          route.pop();
+          continue;
+        }
+
+        DirectoryNode nextNode = frame.directories.next();
+        String nextPath =
+            frame.prefix.isEmpty() ? nextNode.getName() : frame.prefix + "/" + nextNode.getName();
+        if (ignorePaths.contains(nextPath)) {
+          continue;
+        }
+
+        build.bazel.remote.execution.v2.Digest digest = nextNode.getDigest();
         if (digest.getSizeBytes() != 0) {
-          route.push(current);
-          current = directoriesIndex.get(digest).getDirectoriesList().iterator();
-        } else {
-          path.pop();
+          Directory directory = checkNotNull(directoriesIndex.get(digest));
+          route.push(new Frame(nextPath, directory.getDirectoriesList().iterator()));
         }
-        while (!current.hasNext() && !route.isEmpty()) {
-          current = route.pop();
-          path.pop();
-        }
-        atEnd = !current.hasNext();
-        return nextPath;
+        next = nextPath;
+        return;
       }
-    };
+    }
+
+    @Override
+    public String next() {
+      if (next == null) {
+        throw new NoSuchElementException();
+      }
+      String nextPath = next;
+      advance();
+      return nextPath;
+    }
+  }
+
+  @VisibleForTesting
+  static Iterator<String> directoriesIterator(
+      Directory root,
+      Map<build.bazel.remote.execution.v2.Digest, Directory> directoriesIndex,
+      Set<String> ignorePaths) {
+    return new DirectoryIterator(root, directoriesIndex, ignorePaths);
   }
 
   private Set<String> linkedDirectories(
       Map<build.bazel.remote.execution.v2.Digest, Directory> directoriesIndex,
-      build.bazel.remote.execution.v2.Digest rootDigest) {
-    // skip this search if all the directories are real
-    if (linkInputDirectories) {
+      build.bazel.remote.execution.v2.Digest rootDigest,
+      Set<String> ignorePaths) {
+    if (rootDigest.getSizeBytes() != 0) {
       ImmutableSet.Builder<String> builder = ImmutableSet.builder();
 
-      Iterator<String> dirs = directoriesIterator(rootDigest, directoriesIndex);
+      Directory root = checkNotNull(directoriesIndex.get(rootDigest));
+      Iterator<String> dirs = directoriesIterator(root, directoriesIndex, ignorePaths);
       while (dirs.hasNext()) {
         String dir = dirs.next();
         for (Pattern pattern : linkedInputDirectories) {
@@ -245,7 +284,6 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
     private final Set<Path> linkedDirectories; // only need contains
     private final Map<build.bazel.remote.execution.v2.Digest, Directory>
         index; // only need retrieve
-    private final DigestFunction.Value digestFunction;
     private final OutputDirectory outputDirectoryRoot;
     private final Stack<OutputDirectory> outputDirectories = new Stack<>();
     private final List<String> inputFiles = synchronizedList(new ArrayList<>());
@@ -257,13 +295,11 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
         Path root,
         Set<Path> linkedDirectories,
         Map<build.bazel.remote.execution.v2.Digest, Directory> index,
-        DigestFunction.Value digestFunction,
         OutputDirectory outputDirectoryRoot) {
       super(workerExecutedMetadata);
       this.root = root;
       this.linkedDirectories = linkedDirectories;
       this.index = index;
-      this.digestFunction = digestFunction;
       this.outputDirectoryRoot = outputDirectoryRoot;
     }
 
@@ -304,17 +340,16 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
             parentOutputDirectory != null ? parentOutputDirectory.getChild(name) : null;
       }
       if (outputDirectory == null && linkedDirectories.contains(dir)) {
-        // this is scary, given the switch
-        build.bazel.remote.execution.v2.Digest digest =
-            (build.bazel.remote.execution.v2.Digest) attrs.fileKey();
+        Digest digest = (Digest) attrs.fileKey();
+        build.bazel.remote.execution.v2.Digest reapiDigest = DigestUtil.toDigest(digest);
         workerExecutedMetadata.addLinkedInputDirectories(root.relativize(dir).toString());
         futures.add(
             transform(
-                linkDirectory(dir, DigestUtil.fromDigest(digest, digestFunction), index),
+                linkDirectory(dir, digest, index),
                 pathResult -> {
-                  inputDirectories.add(digest);
+                  inputDirectories.add(reapiDigest);
                   if (pathResult.isMissed()) {
-                    fetchedBytes(sumDirectorySize(digest));
+                    fetchedBytes(sumDirectorySize(reapiDigest));
                   }
                   return null;
                 },
@@ -344,18 +379,10 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
         ExecSymlinkAttributes symlinkAttrs = (ExecSymlinkAttributes) attrs;
         populate = putSymlink(file, symlinkAttrs.target());
       } else if (attrs.isRegularFile()) {
-        // more scary
-        build.bazel.remote.execution.v2.Digest digest =
-            (build.bazel.remote.execution.v2.Digest) attrs.fileKey();
+        Digest digest = (Digest) attrs.fileKey();
         ExecFileAttributes fileAttrs = (ExecFileAttributes) attrs;
         // mild risk here with inputFiles missing a key that was referenced...
-        populate =
-            catchingPut(
-                DigestUtil.fromDigest(digest, digestFunction),
-                root,
-                file,
-                fileAttrs.isExecutable(),
-                inputFiles::add);
+        populate = catchingPut(digest, root, file, fileAttrs.isExecutable(), inputFiles::add);
       } else {
         populate = immediateFailedFuture(new IOException("unknown file type for " + file));
         terminate = true;
@@ -369,13 +396,11 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
   public Path createExecDir(
       String operationName,
       Map<build.bazel.remote.execution.v2.Digest, Directory> directoriesIndex,
-      DigestFunction.Value digestFunction,
-      Action action,
+      Digest inputRootDigest,
       Command command,
       @Nullable UserPrincipal owner,
       WorkerExecutedMetadata.Builder workerExecutedMetadata)
       throws IOException, InterruptedException {
-    Digest inputRootDigest = DigestUtil.fromDigest(action.getInputRootDigest(), digestFunction);
     OutputDirectory outputDirectory = createOutputDirectory(command);
 
     Path execDir = root().resolve(operationName);
@@ -384,11 +409,15 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
     }
     Files.createDirectories(execDir);
 
+    // output_paths should never be linked themselves, and their output path chain
+    // will terminate at their parent, making them appear valid for some selections
+    Set<String> ignorePaths = ImmutableSet.copyOf(command.getOutputPathsList());
     Set<Path> linkedInputDirectories =
         linkInputDirectories
             ? ImmutableSet.copyOf(
                 Iterables.transform(
-                    linkedDirectories(directoriesIndex, DigestUtil.toDigest(inputRootDigest)),
+                    linkedDirectories(
+                        directoriesIndex, DigestUtil.toDigest(inputRootDigest), ignorePaths),
                     execDir::resolve))
             : ImmutableSet.of(); // does this work on windows with / separators?
 
@@ -400,7 +429,6 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
             execDir,
             linkedInputDirectories,
             directoriesIndex,
-            digestFunction,
             outputDirectory);
     execTree.walk(execDir, inputRootDigest, visitor);
     Iterable<ListenableFuture<Void>> fetchedFutures = visitor.futures();
@@ -415,6 +443,8 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
         } else {
           try {
             fetchedFuture.get();
+          } catch (CancellationException e) {
+            exceptions.add(e);
           } catch (ExecutionException e) {
             // just to ensure that no other code can react to interrupt status
             exceptions.add(e.getCause());
@@ -440,12 +470,12 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
     } finally {
       if (!success) {
         fileCache.decrementReferences(
-            visitor.inputFiles(), visitor.inputDirectories(), digestFunction);
+            visitor.inputFiles(), visitor.inputDirectories(), inputRootDigest.getDigestFunction());
         Directories.remove(execDir, fileStore);
       }
     }
 
-    rootInputDigestFunction.put(execDir, digestFunction);
+    rootInputDigestFunction.put(execDir, inputRootDigest.getDigestFunction());
     rootInputFiles.put(execDir, visitor.inputFiles());
     rootInputDirectories.put(execDir, visitor.inputDirectories());
 

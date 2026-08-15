@@ -14,13 +14,12 @@
 
 package build.buildfarm.worker;
 
-import build.bazel.remote.execution.v2.Action;
 import build.bazel.remote.execution.v2.ActionResult;
 import build.bazel.remote.execution.v2.Command;
 import build.bazel.remote.execution.v2.Digest;
-import build.bazel.remote.execution.v2.DigestFunction;
 import build.bazel.remote.execution.v2.Directory;
 import build.bazel.remote.execution.v2.ExecutionStage;
+import build.bazel.remote.execution.v2.RequestMetadata;
 import build.buildfarm.common.DigestUtil.ActionKey;
 import build.buildfarm.common.Poller;
 import build.buildfarm.common.Write;
@@ -40,14 +39,22 @@ import java.nio.file.attribute.UserPrincipal;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executor;
-import javax.annotation.Nullable;
+import org.jspecify.annotations.Nullable;
 
 public interface WorkerContext {
   interface IOResource extends AutoCloseable {
+    /**
+     * This close() must be implemented idempotently Several closes in sequence will be called in
+     * order to release resources early with finally-completion for safety.
+     */
     @Override
     void close() throws IOException;
 
     boolean isReferenced();
+
+    Map<String, Long> sample();
+
+    void setCpu(int cores_us) throws IOException;
   }
 
   String getName();
@@ -100,8 +107,7 @@ public interface WorkerContext {
   Path createExecDir(
       String operationName,
       Map<Digest, Directory> directoriesIndex,
-      DigestFunction.Value digestFunction,
-      Action action,
+      build.buildfarm.v1test.Digest inputRootDigest,
       Command command,
       @Nullable UserPrincipal owner,
       WorkerExecutedMetadata.Builder workerExecutedMetadata)
@@ -120,7 +126,7 @@ public interface WorkerContext {
 
   boolean putOperation(Operation operation) throws IOException, InterruptedException;
 
-  void blacklistAction(String actionId) throws IOException, InterruptedException;
+  void blocklistAction(String actionId) throws IOException, InterruptedException;
 
   void putActionResult(ActionKey actionKey, ActionResult actionResult)
       throws IOException, InterruptedException;
@@ -145,4 +151,13 @@ public interface WorkerContext {
   int commandExecutionClaims(Command command);
 
   ResourceLimits commandExecutionSettings(Command command);
+
+  @Nullable
+  default Market market() {
+    return null;
+  }
+
+  default boolean shouldMarketExecution(RequestMetadata requestMetadata) {
+    return false;
+  }
 }
