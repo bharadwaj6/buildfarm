@@ -351,8 +351,14 @@ public class MemoryCAS implements ContentAddressableStorage {
                 digest,
                 UUID.randomUUID(),
                 RequestMetadata.getDefaultInstance());
-        try (OutputStream out = write.getOutput(1, MINUTES, () -> {})) {
-          e.value.getData().writeTo(out);
+        if (write == null) {
+          log.log(
+              Level.WARNING,
+              String.format("no write available for delegating %s", DigestUtil.toString(digest)));
+        } else {
+          try (OutputStream out = write.getOutput(1, MINUTES, () -> {})) {
+            e.value.getData().writeTo(out);
+          }
         }
       } catch (IOException ioEx) {
         log.log(

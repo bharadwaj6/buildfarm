@@ -100,9 +100,12 @@ public final class BuildfarmConfigs {
     }
 
     try (InputStream inputStream = Files.newInputStream(configLocation)) {
-      constructor =
-          new BuildfarmConfigsConstructor(
-              configLocation.getParent().toString(), new LoaderOptions());
+      Path configParent = configLocation.getParent();
+      if (configParent == null) {
+        throw new RuntimeException(
+            "Config file path has no parent directory: " + configLocation);
+      }
+      constructor = new BuildfarmConfigsConstructor(configParent.toString(), new LoaderOptions());
       Yaml yaml = new Yaml(constructor);
       Map<String, Object> customConfigs = yaml.load(inputStream);
       log.info(yaml.dump(customConfigs));

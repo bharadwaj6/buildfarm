@@ -869,8 +869,11 @@ public abstract class CASFileCache implements ContentAddressableStorage {
     try {
       return writesInProgress.get(digest);
     } catch (ExecutionException e) {
-      Throwables.throwIfUnchecked(e.getCause());
-      throw new UncheckedExecutionException(e.getCause());
+      Throwable cause = e.getCause();
+      if (cause != null) {
+        Throwables.throwIfUnchecked(cause);
+      }
+      throw new UncheckedExecutionException(cause);
     }
   }
 
@@ -1765,7 +1768,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
                   Throwable cause = e.getCause();
                   if (cause instanceof Exception) {
                     expirationException = (Exception) cause;
-                  } else {
+                  } else if (cause != null) {
                     log.log(
                         Level.SEVERE,
                         "undeferrable exception during discharge of " + entry.key,
@@ -1773,6 +1776,8 @@ public abstract class CASFileCache implements ContentAddressableStorage {
                     // errors and the like, avoid any deferrals
                     Throwables.throwIfUnchecked(cause);
                     throw new RuntimeException(cause);
+                  } else {
+                    throw new RuntimeException(e);
                   }
                 } catch (InterruptedException e) {
                   // unlikely, all futures must be complete
@@ -1798,11 +1803,13 @@ public abstract class CASFileCache implements ContentAddressableStorage {
           Throwable cause = e.getCause();
           if (cause instanceof Exception) {
             expirationException = (Exception) cause;
-          } else {
+          } else if (cause != null) {
             log.log(Level.SEVERE, "undeferrable exception during discharge of " + entry.key, cause);
             // errors and the like, avoid any deferrals
             Throwables.throwIfUnchecked(cause);
             throw new RuntimeException(cause);
+          } else {
+            throw new RuntimeException(e);
           }
         } catch (InterruptedException e) {
           // FIXME add some suppression
@@ -1917,6 +1924,10 @@ public abstract class CASFileCache implements ContentAddressableStorage {
       }
       // Reuse the parsed blob digest where we have one; recover it from a `_dir` key otherwise.
       Digest digest = fileEntryKey != null ? fileEntryKey.digest() : entryDigest(e.key, e.size);
+      if (digest == null) {
+        // Unparseable entry key — skip expiration of this entry.
+        continue;
+      }
       Entry removedEntry = safeStorageRemoval(digest, e.key);
       // reference compare on purpose
       if (removedEntry == e) {
@@ -2418,15 +2429,17 @@ public abstract class CASFileCache implements ContentAddressableStorage {
                     (expiredEntry) -> {
                       String expiredKey = expiredEntry.key;
                       Digest expiredDigest = entryDigest(expiredKey, expiredEntry.size);
-                      try {
-                        deleteExpiredKey(expiredDigest, expiredKey);
-                      } catch (NoSuchFileException eNoEnt) {
-                        log.log(
-                            Level.SEVERE,
-                            format(
-                                "CASFileCache::putImpl: expired key %s did not exist to delete",
-                                expiredKey),
-                            eNoEnt);
+                      if (expiredDigest != null) {
+                        try {
+                          deleteExpiredKey(expiredDigest, expiredKey);
+                        } catch (NoSuchFileException eNoEnt) {
+                          log.log(
+                              Level.SEVERE,
+                              format(
+                                  "CASFileCache::putImpl: expired key %s did not exist to delete",
+                                  expiredKey),
+                              eNoEnt);
+                        }
                       }
                       FileEntryKey fileEntryKey = parseFileEntryKey(expiredKey, expiredEntry.size);
                       if (fileEntryKey != null

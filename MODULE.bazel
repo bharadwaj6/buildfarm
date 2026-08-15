@@ -112,6 +112,7 @@ maven.install(
         "com.google.code.gson:gson:2.13.2",
         "com.google.errorprone:error_prone_annotations:2.49.0",
         "com.google.errorprone:error_prone_core:2.49.0",
+        "com.uber.nullaway:nullaway:0.12.6",
         "com.google.guava:failureaccess:1.0.3",
         "com.google.guava:guava:33.5.0-jre",
         "com.google.j2objc:j2objc-annotations:3.1",
