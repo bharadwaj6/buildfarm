@@ -143,7 +143,9 @@ def digest(value):
 
 
 def details(entry, name):
-    value = entry.get("details", {}).get(name)
+    raw = entry.get("details")
+    require(isinstance(raw, dict), "missing or malformed details object")
+    value = raw.get(name)
     require(isinstance(value, dict), "missing %s details" % name)
     require(isinstance(value.get("request"), dict), "missing %s request" % name)
     return value
