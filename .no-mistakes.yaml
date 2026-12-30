@@ -1,0 +1,13 @@
+# Fork-only pilot config for bharadwaj6/buildfarm (rehearsal PRs inside this fork only).
+# Do NOT include this file in upstream PRs to buildfarm/buildfarm.
+#
+# Full Bazel unit tests (`bazel test --test_tag_filters=-integration,-redis ...`)
+# are intentionally omitted from commands.test on a 16 GB laptop; task briefs
+# should run targeted `bazel test //path/to:target` for Java changes.
+agent: codex
+commands:
+  lint: "bash .bazelci/package_name_check.sh"
+  test: "python3 .bazelci/test_ingest_grpc_logs.py"
+test:
+  evidence:
+    attach_media: false
