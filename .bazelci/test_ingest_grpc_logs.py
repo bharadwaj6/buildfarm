@@ -329,6 +329,23 @@ class AnalyzerTest(unittest.TestCase):
         with self.assertRaisesRegex(logs.ValidationError, "missing spliceBlob details"):
             self.check(upload, cold, cached)
 
+    def test_non_object_details(self):
+        expected = ("a" * 64, SIZE)
+        for details in (None, [], 1):
+            call = entry(logs.SPLICE)
+            call["details"] = details
+            with self.subTest(details=details):
+                with self.assertRaisesRegex(
+                    logs.ValidationError, "missing or malformed details object"
+                ):
+                    logs.details(call, "spliceBlob")
+                with self.assertRaisesRegex(
+                    logs.ValidationError, "missing or malformed details object"
+                ):
+                    logs.fixture_cdc(
+                        [call], "CDC upload", logs.SPLICE, "spliceBlob", expected
+                    )
+
     def test_missing_remote_fixture_execution(self):
         for mutation in ("remove", "target", "skip", "failed"):
             upload, cold, cached = phases()
