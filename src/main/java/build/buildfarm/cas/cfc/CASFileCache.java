@@ -1953,7 +1953,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
     }
   }
 
-  private Entry safeStorageRemoval(Digest digest, String key) throws IOException {
+  Entry safeStorageRemoval(Digest digest, String key) throws IOException {
     Path path = getPath(digest, key);
     Path expiredPath = getRemovingPath(digest, key);
     boolean deleteExpiredPath = false;
@@ -2789,16 +2789,50 @@ public abstract class CASFileCache implements ContentAddressableStorage {
         }
 
         Entry entry = new Entry(key, blobSizeInBytes, Deadline.after(10, SECONDS));
+        Path target = CASFileCache.this.getPath(actual, key);
+        Lock keyLock;
+        try {
+          keyLock = keyLocks.get(key);
+        } catch (ExecutionException e) {
+          dischargeAndNotify(writeKey, blobSizeInBytes);
+          throw new IOException(e);
+        }
 
-        Entry existingEntry = null;
+        // Hold keyLock across the move and map insert only. Eviction takes the cache monitor
+        // and then keyLock. referenceIfExists takes the monitor, and onInsert is a callback,
+        // so neither runs while keyLock is held. writePath stays until a reference lands:
+        // if the winner is evicted in that gap, the next pass inserts these bytes.
         boolean inserted = false;
         try {
-          // acquire the key lock
-          fileStoreMover.move(writePath, CASFileCache.this.getPath(actual, key));
-          existingEntry = safeStorageInsertion(key, entry);
-          inserted = existingEntry == null;
-        } catch (FileAlreadyExistsException e) {
-          log.log(Level.FINER, "file already exists for " + key + ", nonexistent entry will fail");
+          boolean referenced = false;
+          while (!inserted && !referenced) {
+            keyLock.lock();
+            try {
+              if (storage.get(key) == null) {
+                try {
+                  fileStoreMover.move(writePath, target);
+                } catch (FileAlreadyExistsException e) {
+                  log.log(Level.FINER, "file already exists for " + key);
+                  // The hard-link mover deletes the target, then links. A file with no map
+                  // entry is an orphan; commit and removal both hold keyLock otherwise.
+                  if (storage.get(key) == null) {
+                    Files.deleteIfExists(target);
+                    fileStoreMover.move(writePath, target);
+                  }
+                }
+                if (storage.get(key) == null) {
+                  inserted = safeStorageInsertion(key, entry) == null;
+                }
+              }
+            } finally {
+              keyLock.unlock();
+            }
+            if (!inserted) {
+              // Key lock is released. Eviction can drop the winner here; a false result
+              // retries the insert with writePath, which this pass did not move.
+              referenced = referenceIfExists(key);
+            }
+          }
         } finally {
           Files.deleteIfExists(writePath);
           if (!inserted) {
@@ -2806,28 +2840,8 @@ public abstract class CASFileCache implements ContentAddressableStorage {
           }
         }
 
-        int attempts = 10;
         if (!inserted) {
-          while (existingEntry == null && attempts-- != 0) {
-            existingEntry = storage.get(key);
-            try {
-              MILLISECONDS.sleep(10);
-            } catch (InterruptedException intEx) {
-              throw new IOException(intEx);
-            }
-          }
-
-          if (existingEntry == null) {
-            throw new IOException("existing entry did not appear for " + key);
-          }
-        }
-
-        if (existingEntry != null) {
           log.log(Level.FINER, "lost the race to insert " + key);
-          if (!referenceIfExists(key)) {
-            // we would lose our accountability and have a presumed reference if we returned
-            throw new IllegalStateException("storage conflict with existing key for " + key);
-          }
         } else if (writeWinner.get()) {
           log.log(Level.FINER, "won the race to insert " + key);
           try {
