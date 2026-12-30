@@ -2028,6 +2028,194 @@ class CASFileCacheTest {
   }
 
   @Test
+  public void duplicateWriterReferencesExistingEntry() throws Exception {
+    DuplicateWrite duplicate = duplicateWrite("duplicate reference");
+
+    duplicate.first().close();
+    String key = duplicate.cache().getKey(duplicate.digest(), /* isExecutable= */ false);
+    Entry winner = duplicate.storage().get(key);
+    duplicate.second().close();
+
+    // Each stream inserts or references at refcount 1, then close() drops that reference.
+    Entry entry = duplicate.storage().get(key);
+    assertThat(entry).isSameInstanceAs(winner);
+    assertThat(entry.referenceCount).isEqualTo(0);
+    long onDisk = estimateSizeOnDisk(duplicate.blob().size());
+    assertThat(duplicate.cache().size()).isEqualTo(onDisk);
+    assertThat(duplicate.cache().unreferencedEntryCount()).isEqualTo(1);
+    // The loser's reservation is discharged once; the winner's charge remains.
+    assertThat(duplicate.cache().getEvictedCount()).isEqualTo(1);
+    assertThat(duplicate.cache().getEvictedSize()).isEqualTo(onDisk);
+    assertThat(Files.exists(duplicate.cache().getPath(duplicate.digest(), key))).isTrue();
+  }
+
+  @Test
+  public void duplicateWriterCommitsAfterWinningEntryIsEvicted() throws Exception {
+    // Both writes share writesInProgress for the digest. Completing the first schedules
+    // reset() on expireService, and that cancels the second stream. Defer those tasks so
+    // both commits run here, with the winner removed before the duplicate references it.
+    ExecutorService deferredExpiration = noopExecutor();
+    AtomicBoolean evictOnce = new AtomicBoolean(true);
+    DuplicateWrite duplicate =
+        duplicateWrite(
+            "duplicate eviction",
+            (digest, storage) ->
+                new DirectoryEntryCFC(
+                    root.resolve("commit-race-evict"),
+                    /* maxSizeInBytes= */ 1 << 20,
+                    /* maxEntrySizeInBytes= */ 1 << 20,
+                    /* hexBucketLevels= */ 1,
+                    deferredExpiration,
+                    /* accessRecorder= */ directExecutor(),
+                    storage,
+                    /* zstdBufferPool= */ null,
+                    /* onPut= */ ignored -> {},
+                    /* onExpire= */ ignored -> {},
+                    /* delegate= */ null,
+                    /* delegateSkipLoad= */ false,
+                    (compressor, ignoredDigest, offset) -> {
+                      throw new NoSuchFileException("unused");
+                    }) {
+                  @Override
+                  protected synchronized boolean referenceIfExists(String key) throws IOException {
+                    // charge() probes this before the winner exists. commit() calls it again
+                    // after the duplicate loses the insert and drops keyLock. An unreferenced
+                    // winner here is the eviction the retry must survive.
+                    Entry current = storage.get(key);
+                    if (current != null
+                        && current.referenceCount == 0
+                        && evictOnce.compareAndSet(true, false)) {
+                      Entry removed = safeStorageRemoval(digest, key);
+                      if (removed != current) {
+                        throw new IOException("removal did not match the winning entry");
+                      }
+                      dischargeEntryFuture(removed, deferredExpiration);
+                    }
+                    return super.referenceIfExists(key);
+                  }
+                });
+
+    duplicate.first().close();
+    String key = duplicate.cache().getKey(duplicate.digest(), /* isExecutable= */ false);
+    Entry winner = duplicate.storage().get(key);
+    duplicate.second().close();
+
+    // Close drops the duplicate's new reference. Its charge replaces the evicted winner's.
+    Entry entry = duplicate.storage().get(key);
+    long onDisk = estimateSizeOnDisk(duplicate.blob().size());
+    assertThat(entry).isNotNull();
+    assertThat(entry).isNotSameInstanceAs(winner);
+    assertThat(entry.referenceCount).isEqualTo(0);
+    assertThat(duplicate.cache().size()).isEqualTo(onDisk);
+    assertThat(duplicate.cache().unreferencedEntryCount()).isEqualTo(1);
+    assertThat(duplicate.cache().getEvictedCount()).isEqualTo(1);
+    assertThat(duplicate.cache().getEvictedSize()).isEqualTo(onDisk);
+    assertThat(Files.readAllBytes(duplicate.cache().getPath(duplicate.digest(), key)))
+        .isEqualTo(duplicate.blob().toByteArray());
+  }
+
+  /** Accepts tasks and does not run them. Used so expiration cannot cancel an in-flight write. */
+  private static ExecutorService noopExecutor() {
+    return new AbstractExecutorService() {
+      @Override
+      public void shutdown() {}
+
+      @Override
+      public List<Runnable> shutdownNow() {
+        return List.of();
+      }
+
+      @Override
+      public boolean isShutdown() {
+        return false;
+      }
+
+      @Override
+      public boolean isTerminated() {
+        return false;
+      }
+
+      @Override
+      public boolean awaitTermination(long timeout, TimeUnit unit) {
+        return true;
+      }
+
+      @Override
+      public void execute(Runnable command) {}
+    };
+  }
+
+  private DuplicateWrite duplicateWrite(String contents) throws Exception {
+    return duplicateWrite(
+        contents,
+        (digest, storage) ->
+            newDirectoryCache(root.resolve("commit-race-reference"), storage));
+  }
+
+  private DuplicateWrite duplicateWrite(String contents, DirectoryCacheFactory factory)
+      throws Exception {
+    ByteString blob = ByteString.copyFromUtf8(contents);
+    Digest digest = DIGEST_UTIL.compute(blob);
+    ConcurrentMap<String, Entry> storage = Maps.newConcurrentMap();
+    DirectoryEntryCFC cache = factory.create(digest, storage);
+    cache.initializeRootDirectory();
+    cache.setBlockSizeForTesting(TEST_BLOCK_SIZE);
+    Write firstWrite =
+        cache.getWrite(
+            Compressor.Value.IDENTITY,
+            digest,
+            UUID.randomUUID(),
+            RequestMetadata.getDefaultInstance());
+    Write secondWrite =
+        cache.getWrite(
+            Compressor.Value.IDENTITY,
+            digest,
+            UUID.randomUUID(),
+            RequestMetadata.getDefaultInstance());
+    // Both outputs must be open before either commits, or the second charge references the winner
+    // and never reaches commit. Expiration is deferred by the cache under test: completing the
+    // first write otherwise cancels the second stream on expireService.
+    OutputStream first = firstWrite.getOutput(1, SECONDS, () -> {});
+    OutputStream second = secondWrite.getOutput(1, SECONDS, () -> {});
+    blob.writeTo(first);
+    blob.writeTo(second);
+    return new DuplicateWrite(cache, storage, digest, blob, first, second);
+  }
+
+  private DirectoryEntryCFC newDirectoryCache(Path cacheRoot, ConcurrentMap<String, Entry> storage) {
+    return new DirectoryEntryCFC(
+        cacheRoot,
+        /* maxSizeInBytes= */ 1 << 20,
+        /* maxEntrySizeInBytes= */ 1 << 20,
+        /* hexBucketLevels= */ 1,
+        noopExecutor(),
+        /* accessRecorder= */ directExecutor(),
+        storage,
+        /* zstdBufferPool= */ null,
+        /* onPut= */ ignored -> {},
+        /* onExpire= */ ignored -> {},
+        /* delegate= */ null,
+        /* delegateSkipLoad= */ false,
+        (compressor, digest, offset) -> {
+          throw new NoSuchFileException(digest.toString());
+        });
+  }
+
+  @FunctionalInterface
+  private interface DirectoryCacheFactory {
+    DirectoryEntryCFC create(Digest digest, ConcurrentMap<String, Entry> storage)
+        throws IOException;
+  }
+
+  private record DuplicateWrite(
+      DirectoryEntryCFC cache,
+      ConcurrentMap<String, Entry> storage,
+      Digest digest,
+      ByteString blob,
+      OutputStream first,
+      OutputStream second) {}
+
+  @Test
   public void maxEntrySizeUsesLogicalSizeNotBlockAligned() throws Exception {
     // To test that maxEntrySizeInBytes compares against logical size (not on-disk size),
     // we need: logical < maxEntrySizeInBytes < on-disk.
