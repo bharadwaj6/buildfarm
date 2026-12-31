@@ -2792,43 +2792,53 @@ public abstract class CASFileCache implements ContentAddressableStorage {
 
         Entry existingEntry = null;
         boolean inserted = false;
+
+        // Coordinate the move and insertion under the per-key lock only when the key
+        // is not already present. This prevents the race where eviction removes the
+        // winning entry between createLink and referenceIfExists.
+        Lock keyLock = keyLocks.getUnchecked(key);
+        keyLock.lock();
         try {
-          // acquire the key lock
-          fileStoreMover.move(writePath, CASFileCache.this.getPath(actual, key));
-          existingEntry = safeStorageInsertion(key, entry);
-          inserted = existingEntry == null;
-        } catch (FileAlreadyExistsException e) {
-          log.log(Level.FINER, "file already exists for " + key + ", nonexistent entry will fail");
-        } finally {
-          Files.deleteIfExists(writePath);
-          if (!inserted) {
-            dischargeAndNotify(writeKey, blobSizeInBytes);
-          }
-        }
-
-        int attempts = 10;
-        if (!inserted) {
-          while (existingEntry == null && attempts-- != 0) {
-            existingEntry = storage.get(key);
-            try {
-              MILLISECONDS.sleep(10);
-            } catch (InterruptedException intEx) {
-              throw new IOException(intEx);
-            }
-          }
-
+          existingEntry = storage.get(key);
           if (existingEntry == null) {
-            throw new IOException("existing entry did not appear for " + key);
+            // We are the potential winner: move the temp file and insert the entry
+            fileStoreMover.move(writePath, CASFileCache.this.getPath(actual, key));
+            existingEntry = storage.putIfAbsent(key, entry);
+            inserted = existingEntry == null;
+          }
+        } finally {
+          keyLock.unlock();
+        }
+
+        // If another writer already inserted an entry, we lost the race.
+        // Keep writePath until we successfully acquire a reference.
+        // If the existing entry is evicted before we can reference it, retry by
+        // re-inserting our own entry (we still have the verified writePath on disk).
+        while (existingEntry != null) {
+          // referenceIfExists and dischargeAndNotify must remain outside keyLocks
+          // to preserve the existing this -> keyLocks lock ordering used by
+          // expireEntry / safeStorageRemoval.
+          if (referenceIfExists(key)) {
+            log.log(Level.FINER, "lost the race to insert " + key + ", referenced existing entry");
+            break;
+          }
+          // The existing entry was evicted or is invalid. Retry insertion with our writePath.
+          // Re-acquire the lock and check if the key is still absent.
+          keyLock.lock();
+          try {
+            existingEntry = storage.get(key);
+            if (existingEntry == null) {
+              // The slot is free again; we can insert our entry.
+              fileStoreMover.move(writePath, CASFileCache.this.getPath(actual, key));
+              existingEntry = storage.putIfAbsent(key, entry);
+              inserted = existingEntry == null;
+            }
+          } finally {
+            keyLock.unlock();
           }
         }
 
-        if (existingEntry != null) {
-          log.log(Level.FINER, "lost the race to insert " + key);
-          if (!referenceIfExists(key)) {
-            // we would lose our accountability and have a presumed reference if we returned
-            throw new IllegalStateException("storage conflict with existing key for " + key);
-          }
-        } else if (writeWinner.get()) {
+        if (inserted) {
           log.log(Level.FINER, "won the race to insert " + key);
           try {
             onInsert.run();
